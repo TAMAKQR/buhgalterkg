@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type ChangeEvent, type CSSProperties, type FormEvent } from "react";
+import { useCallback, useDeferredValue, useEffect, useId, useMemo, useRef, useState, type ChangeEvent, type CSSProperties, type FormEvent } from "react";
 import { useToast } from '@/components/ui/toast';
 import useSWR from "swr";
 import {
@@ -1606,10 +1606,85 @@ const ExpenseStructureChart = ({ cashOut, collections, payouts, adjustments, cur
 
 type DailyPoint = { date: string; cashIn: number; cashOut: number; collections: number };
 type ChartInterval = "auto" | "day" | "week" | "month";
+type LineChartPoint = { x: number; y: number };
 
-const DailyLineChart = ({ data: rawData, timeZone }: { data: DailyPoint[]; timeZone: string }) => {
+const makeBoundedSmoothPath = (points: LineChartPoint[]) => {
+    if (!points.length) return "";
+    if (points.length === 1) return `M${points[0].x.toFixed(1)},${points[0].y.toFixed(1)}`;
+
+    const tension = 0.18;
+    let path = `M${points[0].x.toFixed(1)},${points[0].y.toFixed(1)}`;
+
+    for (let i = 0; i < points.length - 1; i += 1) {
+        const prev = points[i - 1] ?? points[i];
+        const current = points[i];
+        const next = points[i + 1];
+        const after = points[i + 2] ?? next;
+        const minY = Math.min(current.y, next.y);
+        const maxY = Math.max(current.y, next.y);
+        const clampX = (value: number) => Math.max(current.x, Math.min(next.x, value));
+        const clampY = (value: number) => Math.max(minY, Math.min(maxY, value));
+
+        // Keeping both control points inside the segment bounds prevents the
+        // curve from inventing negative values or peaks above the real data.
+        const cp1x = clampX(current.x + (next.x - prev.x) * tension);
+        const cp1y = clampY(current.y + (next.y - prev.y) * tension);
+        const cp2x = clampX(next.x - (after.x - current.x) * tension);
+        const cp2y = clampY(next.y - (after.y - current.y) * tension);
+
+        path += ` C${cp1x.toFixed(1)},${cp1y.toFixed(1)} ${cp2x.toFixed(1)},${cp2y.toFixed(1)} ${next.x.toFixed(1)},${next.y.toFixed(1)}`;
+    }
+
+    return path;
+};
+
+const getNiceChartStep = (maxValue: number, targetIntervals = 5) => {
+    const roughStep = Math.max(maxValue, 1) / targetIntervals;
+    const magnitude = 10 ** Math.floor(Math.log10(roughStep));
+    const normalized = roughStep / magnitude;
+    const multiplier = normalized <= 1
+        ? 1
+        : normalized <= 2
+            ? 2
+            : normalized <= 2.5
+                ? 2.5
+                : normalized <= 5
+                    ? 5
+                    : 10;
+    return multiplier * magnitude;
+};
+
+const DailyLineChart = ({ data: rawData, timeZone, currency }: { data: DailyPoint[]; timeZone: string; currency?: string }) => {
     const [interval, setInterval] = useState<ChartInterval>("auto");
-    if (!rawData.length) return null;
+    const chartViewportRef = useRef<HTMLDivElement>(null);
+    const [viewportWidth, setViewportWidth] = useState(0);
+    const clipId = useId().replace(/:/g, "");
+    const hasData = rawData.length > 0;
+
+    useEffect(() => {
+        const element = chartViewportRef.current;
+        if (!hasData || !element) return;
+
+        const updateWidth = (width = element.clientWidth) => {
+            const nextWidth = Math.max(0, Math.floor(width));
+            setViewportWidth((currentWidth) => currentWidth === nextWidth ? currentWidth : nextWidth);
+        };
+        updateWidth();
+
+        if (typeof ResizeObserver === "undefined") {
+            const handleResize = () => updateWidth();
+            window.addEventListener("resize", handleResize);
+            return () => window.removeEventListener("resize", handleResize);
+        }
+
+        const observer = new ResizeObserver((entries) => {
+            updateWidth(entries[0]?.contentRect.width ?? element.clientWidth);
+        });
+        observer.observe(element);
+        return () => observer.disconnect();
+    }, [hasData]);
+
+    if (!hasData) return null;
 
     const spanDays = Math.max(1, Math.round((Date.parse(`${rawData.at(-1)?.date}T12:00:00Z`) - Date.parse(`${rawData[0].date}T12:00:00Z`)) / 86_400_000) + 1);
     const resolvedInterval: Exclude<ChartInterval, "auto"> = interval === "auto"
@@ -1640,19 +1715,27 @@ const DailyLineChart = ({ data: rawData, timeZone }: { data: DailyPoint[]; timeZ
         timeZone,
     });
 
-    // Give every period a fixed visual slot. Dense monthly series should scroll
-    // horizontally instead of compressing dates into an unreadable chart.
-    const isScrollableDailyChart = resolvedInterval === "day";
-    const W = isScrollableDailyChart ? Math.max(720, data.length * 52 + 88) : 900;
-    const H = 240;
-    const PX = 44;
-    const PY = 24;
-    const PB = 32;
+    // Fill wide cards while retaining a readable minimum distance between
+    // periods. On a narrow screen only the chart scrolls, not the whole page.
+    const pointGap = resolvedInterval === "month" ? 84 : resolvedInterval === "week" ? 64 : 52;
+    const H = 280;
+    const PX = 48;
+    const PY = 20;
+    const PB = 36;
+    const contentMinWidth = PX * 2 + Math.max(data.length - 1, 0) * pointGap;
+    const W = Math.max(viewportWidth || 720, contentMinWidth);
     const chartW = W - PX * 2;
     const chartH = H - PY - PB;
 
     const allValues = data.flatMap((d) => [d.cashIn, d.cashOut, d.collections]);
-    const maxVal = Math.max(...allValues, 100);
+    const hasActivity = allValues.some((value) => value > 0);
+    const observedMax = Math.max(...allValues, 100);
+    const tickStep = getNiceChartStep(observedMax);
+    let topTick = Math.ceil(observedMax / tickStep) * tickStep;
+    if (topTick - observedMax < observedMax * 0.04) {
+        topTick += tickStep;
+    }
+    const maxVal = topTick;
     const minVal = 0;
     const range = maxVal - minVal || 1;
 
@@ -1665,127 +1748,160 @@ const DailyLineChart = ({ data: rawData, timeZone }: { data: DailyPoint[]; timeZ
     const pointsOut = data.map((d, i) => ({ x: toX(i), y: toY(d.cashOut) }));
     const pointsCollections = data.map((d, i) => ({ x: toX(i), y: toY(d.collections) }));
 
-    const makeSmoothPath = (points: { x: number; y: number }[]) => {
-        if (!points.length) return '';
-        if (points.length === 1) return `M${points[0].x.toFixed(1)},${points[0].y.toFixed(1)}`;
+    const pathIn = makeBoundedSmoothPath(pointsIn);
+    const pathOut = makeBoundedSmoothPath(pointsOut);
+    const pathCollections = makeBoundedSmoothPath(pointsCollections);
 
-        const tension = 0.18;
-        let path = `M${points[0].x.toFixed(1)},${points[0].y.toFixed(1)}`;
-
-        for (let i = 0; i < points.length - 1; i += 1) {
-            const prev = points[i - 1] ?? points[i];
-            const current = points[i];
-            const next = points[i + 1];
-            const after = points[i + 2] ?? next;
-
-            const cp1x = current.x + (next.x - prev.x) * tension;
-            const cp1y = current.y + (next.y - prev.y) * tension;
-            const cp2x = next.x - (after.x - current.x) * tension;
-            const cp2y = next.y - (after.y - current.y) * tension;
-
-            path += ` C${cp1x.toFixed(1)},${cp1y.toFixed(1)} ${cp2x.toFixed(1)},${cp2y.toFixed(1)} ${next.x.toFixed(1)},${next.y.toFixed(1)}`;
-        }
-
-        return path;
-    };
-
-    const pathIn = makeSmoothPath(pointsIn);
-    const pathOut = makeSmoothPath(pointsOut);
-    const pathCollections = makeSmoothPath(pointsCollections);
-
-    const gridLines = 4;
-    const gridSteps = Array.from({ length: gridLines + 1 }, (_, i) => minVal + (range / gridLines) * i);
+    const gridSteps = Array.from(
+        { length: Math.floor(topTick / tickStep) + 1 },
+        (_, i) => i * tickStep,
+    );
 
     const formatShort = (v: number) => {
-        const abs = v / 100;
-        if (abs >= 1_000_000) return `${(abs / 1_000_000).toFixed(1)}M`;
-        if (abs >= 1_000) return `${(abs / 1_000).toFixed(0)}K`;
-        return abs.toFixed(0);
+        const amount = v / 100;
+        const abs = Math.abs(amount);
+        const sign = amount < 0 ? "−" : "";
+        if (abs >= 1_000_000) return `${sign}${(abs / 1_000_000).toFixed(1)}M`;
+        if (abs >= 1_000) return `${sign}${(abs / 1_000).toFixed(abs >= 10_000 ? 0 : 1)}K`;
+        return `${sign}${new Intl.NumberFormat("ru-RU", { maximumFractionDigits: abs < 10 ? 1 : 0 }).format(abs)}`;
     };
 
-    const formatAxisDate = (value: string) => {
+    const formatAxisDate = (value: string, index: number) => {
         const [year, month, day] = value.split("-").map(Number);
         const date = new Date(Date.UTC(year, (month || 1) - 1, day || 1, 12, 0, 0));
         if (Number.isNaN(date.getTime())) {
             return value;
         }
-        if (resolvedInterval === "day") return String(day || 1);
+        if (resolvedInterval === "day") {
+            const previousDate = data[index - 1]?.date;
+            const startsNewMonth = !previousDate || previousDate.slice(0, 7) !== value.slice(0, 7);
+            return startsNewMonth ? dailyAxisDateFormatter.format(date).replace('.', '') : String(day || 1);
+        }
         if (resolvedInterval === "month") {
             return new Intl.DateTimeFormat("ru-RU", { month: "short", year: "2-digit", timeZone }).format(date).replace('.', '');
         }
         return dailyAxisDateFormatter.format(date).replace('.', '');
     };
-    const formatExact = (value: number) => new Intl.NumberFormat("ru-RU", {
-        minimumFractionDigits: 0,
-        maximumFractionDigits: 2,
-    }).format(value / 100);
+    const tooltipDateFormatter = new Intl.DateTimeFormat("ru-RU", {
+        day: "numeric",
+        month: "long",
+        year: "numeric",
+        timeZone,
+    });
+    const tooltipMonthFormatter = new Intl.DateTimeFormat("ru-RU", {
+        month: "long",
+        year: "numeric",
+        timeZone,
+    });
+    const formatTooltipPeriod = (value: string) => {
+        const date = new Date(`${value}T12:00:00.000Z`);
+        if (Number.isNaN(date.getTime())) return value;
+        if (resolvedInterval === "month") return tooltipMonthFormatter.format(date);
+        if (resolvedInterval === "week") return `Неделя с ${tooltipDateFormatter.format(date)}`;
+        return tooltipDateFormatter.format(date);
+    };
+    const getHoverBounds = (index: number) => {
+        if (data.length === 1) return { left: PX, width: chartW };
+        const left = index === 0 ? PX : toX(index) - xStep / 2;
+        const right = index === data.length - 1 ? W - PX : toX(index) + xStep / 2;
+        return { left, width: right - left };
+    };
 
     return (
         <Card className="col-span-1 lg:col-span-4 p-4">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                 <div>
                     <p className="text-[11px] uppercase tracking-widest text-slate-500 dark:text-white/35">Доход / Расход</p>
-                    <p className="mt-1 text-xs text-slate-500 dark:text-white/40">{resolvedInterval === "day" ? "По дням" : resolvedInterval === "week" ? "По неделям" : "По месяцам"} · {data.length} точек</p>
+                    <p className="mt-1 text-xs text-slate-500 dark:text-white/40">{resolvedInterval === "day" ? "По дням" : resolvedInterval === "week" ? "По неделям" : "По месяцам"} · {data.length} точек · {currency || "KGS"}</p>
                 </div>
-                <div className="flex rounded-lg border border-slate-200 bg-slate-50 p-1 text-xs dark:border-white/[0.08] dark:bg-white/[0.04]" aria-label="Интервал графика">
+                <div className="flex rounded-lg border border-slate-200 bg-slate-50 p-1 text-xs dark:border-white/[0.08] dark:bg-white/[0.04]" role="group" aria-label="Интервал графика">
                     {([['auto', 'Авто'], ['day', 'День'], ['week', 'Неделя'], ['month', 'Месяц']] as const).map(([value, label]) => (
-                        <button key={value} type="button" onClick={() => setInterval(value)} className={`rounded-md px-2.5 py-1.5 transition ${interval === value ? 'bg-white font-medium text-slate-900 shadow-sm dark:bg-white/[0.12] dark:text-white' : 'text-slate-500 hover:text-slate-900 dark:text-white/45 dark:hover:text-white'}`}>{label}</button>
+                        <button key={value} type="button" aria-pressed={interval === value} onClick={() => setInterval(value)} className={`rounded-md px-2.5 py-1.5 transition ${interval === value ? 'bg-white font-medium text-slate-900 shadow-sm dark:bg-white/[0.12] dark:text-white' : 'text-slate-500 hover:text-slate-900 dark:text-white/45 dark:hover:text-white'}`}>{label}</button>
                     ))}
                 </div>
             </div>
-            <div className={isScrollableDailyChart ? "overflow-x-auto pb-1 [scrollbar-width:thin]" : "w-full pb-1"}>
-            <svg viewBox={`0 0 ${W} ${H}`} className={isScrollableDailyChart ? "h-[280px] max-w-none" : "h-[280px] w-full"} style={isScrollableDailyChart ? { width: `${W}px` } : undefined} preserveAspectRatio="xMidYMid meet">
-                {/* grid */}
-                {gridSteps.map((v) => (
-                    <g key={v}>
-                        <line x1={PX} y1={toY(v)} x2={W - PX} y2={toY(v)} stroke="var(--border-color)" strokeDasharray="2 5" opacity="0.7" />
-                        <text x={PX - 6} y={toY(v) + 3} textAnchor="end" fill="var(--text-tertiary)" fontSize="8.5" opacity="0.9">{formatShort(v)}</text>
+            <div ref={chartViewportRef} className="w-full overflow-x-auto pb-1 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-400/50 [scrollbar-width:thin]" role="region" aria-label="Прокручиваемая область графика" tabIndex={0}>
+                {hasActivity ? (
+                    <svg
+                        viewBox={`0 0 ${W} ${H}`}
+                        width={W}
+                        height={H}
+                        className="h-[280px] max-w-none"
+                        style={{ width: `${W}px` }}
+                        preserveAspectRatio="xMidYMid meet"
+                        role="img"
+                        aria-label={`График доходов, расходов и инкассации по ${resolvedInterval === "day" ? "дням" : resolvedInterval === "week" ? "неделям" : "месяцам"}`}
+                    >
+                    <defs>
+                        <clipPath id={clipId}>
+                            <rect x={PX} y={PY} width={chartW} height={chartH} />
+                        </clipPath>
+                    </defs>
+                    {/* grid */}
+                    {gridSteps.map((v) => (
+                        <g key={v}>
+                            <line x1={PX} y1={toY(v)} x2={W - PX} y2={toY(v)} stroke="var(--border-color)" strokeDasharray="2 5" opacity="0.7" />
+                            <text x={PX - 7} y={toY(v) + 3.5} textAnchor="end" fill="var(--text-tertiary)" fontSize="10" opacity="0.9">{formatShort(v)}</text>
+                        </g>
+                    ))}
+                    <g clipPath={`url(#${clipId})`}>
+                        {/* area fills */}
+                        <path
+                            d={`${pathIn} L${toX(data.length - 1).toFixed(1)},${toY(0).toFixed(1)} L${toX(0).toFixed(1)},${toY(0).toFixed(1)} Z`}
+                            fill="rgba(52,211,153,0.08)"
+                        />
+                        <path
+                            d={`${pathOut} L${toX(data.length - 1).toFixed(1)},${toY(0).toFixed(1)} L${toX(0).toFixed(1)},${toY(0).toFixed(1)} Z`}
+                            fill="rgba(248,113,113,0.05)"
+                        />
+                        {/* lines */}
+                        <path d={pathIn} fill="none" stroke="#34d399" strokeWidth="1.8" strokeLinejoin="round" strokeLinecap="round" />
+                        <path d={pathOut} fill="none" stroke="#f87171" strokeWidth="1.5" strokeLinejoin="round" strokeLinecap="round" strokeDasharray="4 4" />
+                        <path d={pathCollections} fill="none" stroke="#22d3ee" strokeWidth="1.5" strokeLinejoin="round" strokeLinecap="round" strokeDasharray="2 3" />
                     </g>
-                ))}
-                {/* area fills */}
-                <path
-                    d={`${pathIn} L${toX(data.length - 1).toFixed(1)},${toY(0).toFixed(1)} L${toX(0).toFixed(1)},${toY(0).toFixed(1)} Z`}
-                    fill="rgba(52,211,153,0.08)"
-                />
-                <path
-                    d={`${pathOut} L${toX(data.length - 1).toFixed(1)},${toY(0).toFixed(1)} L${toX(0).toFixed(1)},${toY(0).toFixed(1)} Z`}
-                    fill="rgba(248,113,113,0.05)"
-                />
-                {/* lines */}
-                <path d={pathIn} fill="none" stroke="#34d399" strokeWidth="1.15" strokeLinejoin="round" strokeLinecap="round" />
-                <path d={pathOut} fill="none" stroke="#f87171" strokeWidth="1.05" strokeLinejoin="round" strokeLinecap="round" strokeDasharray="4 4" />
-                <path d={pathCollections} fill="none" stroke="#22d3ee" strokeWidth="1.05" strokeLinejoin="round" strokeLinecap="round" strokeDasharray="2 3" />
-                {/* dots */}
-                {data.map((d, i) => (
-                    <g key={d.date}>
-                        <title>{`${d.date} · Доход ${formatExact(d.cashIn)} · Расход ${formatExact(d.cashOut)} · Инкассация ${formatExact(d.collections)}`}</title>
-                        <circle cx={toX(i)} cy={toY(d.cashIn)} r="1.9" fill="#34d399" stroke="rgba(15,23,42,0.35)" strokeWidth="0.45" />
-                        <circle cx={toX(i)} cy={toY(d.cashOut)} r="1.9" fill="#f87171" stroke="rgba(15,23,42,0.28)" strokeWidth="0.45" />
-                        {d.collections > 0 && <circle cx={toX(i)} cy={toY(d.collections)} r="1.9" fill="#22d3ee" stroke="rgba(15,23,42,0.28)" strokeWidth="0.45" />}
-                    </g>
-                ))}
-                {/* x labels */}
-                {data.map((d, i) => (
-                    <text key={`lbl-${d.date}`} x={toX(i)} y={H - 6} textAnchor="middle" fill="var(--text-tertiary)" fontSize="9" opacity="0.95">
-                        {formatAxisDate(d.date)}
-                    </text>
-                ))}
-            </svg>
+                    {/* dots and generous hover targets */}
+                    {data.map((d, i) => {
+                        const hoverBounds = getHoverBounds(i);
+                        return (
+                            <g key={d.date}>
+                                {d.cashIn > 0 && <circle cx={toX(i)} cy={toY(d.cashIn)} r="2.35" fill="#34d399" stroke="rgba(15,23,42,0.35)" strokeWidth="0.5" />}
+                                {d.cashOut > 0 && <circle cx={toX(i)} cy={toY(d.cashOut)} r="2.35" fill="#f87171" stroke="rgba(15,23,42,0.28)" strokeWidth="0.5" />}
+                                {d.collections > 0 && <circle cx={toX(i)} cy={toY(d.collections)} r="2.35" fill="#22d3ee" stroke="rgba(15,23,42,0.28)" strokeWidth="0.5" />}
+                                <rect x={hoverBounds.left} y={PY} width={hoverBounds.width} height={chartH} fill="transparent">
+                                    <title>{`${formatTooltipPeriod(d.date)} · Доход ${formatCurrency(d.cashIn, currency)} · Расход ${formatCurrency(d.cashOut, currency)} · Инкассация ${formatCurrency(d.collections, currency)}`}</title>
+                                </rect>
+                            </g>
+                        );
+                    })}
+                    {/* x labels */}
+                    {data.map((d, i) => (
+                        <text key={`lbl-${d.date}`} x={toX(i)} y={H - 8} textAnchor="middle" fill="var(--text-tertiary)" fontSize="10" opacity="0.95">
+                            {formatAxisDate(d.date, i)}
+                        </text>
+                    ))}
+                    </svg>
+                ) : (
+                    <div className="flex h-[280px] w-full items-center justify-center text-sm text-slate-500 dark:text-white/40" role="status">
+                        Нет операций за выбранный период
+                    </div>
+                )}
             </div>
-            <div className="mt-2 flex items-center justify-center gap-5 text-[11px] text-slate-600 dark:text-white/50">
-                <span className="flex items-center gap-1.5">
-                    <span className="inline-block h-2 w-4 rounded-sm bg-emerald-400" />
-                    Доход
-                </span>
-                <span className="flex items-center gap-1.5">
-                    <span className="inline-block h-2 w-4 rounded-sm bg-rose-400" style={{ backgroundImage: 'repeating-linear-gradient(90deg, transparent, transparent 3px, rgba(100,116,139,0.45) 3px, rgba(100,116,139,0.45) 5px)' }} />
-                    Расход
-                </span>
-                <span className="flex items-center gap-1.5">
-                    <span className="inline-block h-2 w-4 rounded-sm bg-cyan-300" />
-                    Инкассация
-                </span>
-            </div>
+            {hasActivity && (
+                <div className="mt-2 flex flex-wrap items-center justify-center gap-x-5 gap-y-2 text-[11px] text-slate-600 dark:text-white/50">
+                    <span className="flex items-center gap-1.5">
+                        <svg viewBox="0 0 18 8" className="h-2 w-[18px]" aria-hidden="true"><line x1="1" y1="4" x2="17" y2="4" stroke="#34d399" strokeWidth="2" strokeLinecap="round" /></svg>
+                        Доход
+                    </span>
+                    <span className="flex items-center gap-1.5">
+                        <svg viewBox="0 0 18 8" className="h-2 w-[18px]" aria-hidden="true"><line x1="1" y1="4" x2="17" y2="4" stroke="#f87171" strokeWidth="2" strokeDasharray="4 3" strokeLinecap="round" /></svg>
+                        Расход
+                    </span>
+                    <span className="flex items-center gap-1.5">
+                        <svg viewBox="0 0 18 8" className="h-2 w-[18px]" aria-hidden="true"><line x1="1" y1="4" x2="17" y2="4" stroke="#22d3ee" strokeWidth="2" strokeDasharray="2 3" strokeLinecap="round" /></svg>
+                        Инкассация
+                    </span>
+                </div>
+            )}
         </Card>
     );
 };
@@ -2824,7 +2940,7 @@ export function AdminDashboard({ user, onLogout }: AdminDashboardProps) {
                                         </div>
                                         <div className="col-span-1 grid grid-cols-1 gap-3 lg:col-span-4 lg:grid-cols-4">
                                             {overview.dailySeries && overview.dailySeries.length > 0 ? (
-                                                <DailyLineChart data={overview.dailySeries} timeZone={overviewTimezone} />
+                                                <DailyLineChart data={overview.dailySeries} timeZone={overviewTimezone} currency={overviewCurrency} />
                                             ) : null}
                                             <AnalyticsFlowChart
                                                 inflow={overview.totals.cashIn}
