@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { LedgerEntryType, PaymentMethod, Prisma, RoomStatus, ShiftStatus, StayStatus, UserRole } from "@prisma/client";
+import { LedgerEntryType, PaymentMethod, Prisma, RoomStatus, ShiftStatus, UserRole } from "@prisma/client";
 
 import { prisma } from "@/lib/db";
 import { getCountryConfig } from "@/lib/country";
@@ -8,7 +8,6 @@ import { getSessionUser } from "@/lib/server/session";
 import { parseDateOnly, parseInputValue } from "@/lib/timezone";
 import { handleApiError } from "@/lib/server/errors";
 import { getCountryFromRequest } from "@/lib/server/request-country";
-import { isCollectionLedgerEntry } from "@/lib/ledger";
 
 export const dynamic = "force-dynamic";
 
@@ -122,15 +121,6 @@ const clampPositive = (value: number) => Math.max(value, 0);
 
 const scorePart = (value: number, max: number) => (max > 0 ? clampPositive(value) / max : 0);
 
-const overlapNights = (start: Date, end: Date, rangeStart: Date, rangeEnd: Date) => {
-    const from = Math.max(start.getTime(), rangeStart.getTime());
-    const to = Math.min(end.getTime(), rangeEnd.getTime());
-    if (to <= from) {
-        return 0;
-    }
-    return Math.max(1, Math.ceil((to - from) / 86_400_000));
-};
-
 const EXPENSE_PAGE_SIZE = 50;
 const EXPENSE_PAGE_SIZE_MAX = 100;
 const expenseEntryTypes = [
@@ -138,6 +128,75 @@ const expenseEntryTypes = [
     LedgerEntryType.MANAGER_PAYOUT,
     LedgerEntryType.ADJUSTMENT,
 ] as const;
+
+const collectionSqlPredicate = Prisma.sql`
+    "entry"."entryType"::text = 'CASH_OUT'
+    AND (
+        COALESCE("category"."name", '') ILIKE '%инкассац%'
+        OR COALESCE("category"."name", '') ILIKE '%инкасац%'
+        OR COALESCE("category"."name", '') ILIKE '%inkass%'
+        OR COALESCE("category"."name", '') ILIKE '%incass%'
+        OR COALESCE("category"."name", '') ILIKE '%collection%'
+        OR COALESCE("entry"."note", '') ILIKE '%инкассац%'
+        OR COALESCE("entry"."note", '') ILIKE '%инкасац%'
+        OR COALESCE("entry"."note", '') ILIKE '%inkass%'
+        OR COALESCE("entry"."note", '') ILIKE '%incass%'
+        OR COALESCE("entry"."note", '') ILIKE '%collection%'
+    )
+`;
+
+type RankingLedgerAggregate = {
+    hotelId: string;
+    hotelName: string;
+    currency: string;
+    managerId: string | null;
+    managerName: string | null;
+    shiftId: string | null;
+    shiftNumber: number | null;
+    shiftOpenedAt: Date | null;
+    shiftStatus: ShiftStatus | null;
+    entryType: LedgerEntryType;
+    method: PaymentMethod;
+    isCollection: boolean;
+    amount: bigint;
+};
+
+type LedgerAggregate = {
+    entryType: LedgerEntryType;
+    method: PaymentMethod;
+    isCollection: boolean;
+    amount: bigint;
+};
+
+type RankingStayAggregate = {
+    hotelId: string;
+    hotelName: string;
+    currency: string;
+    managerId: string | null;
+    managerName: string | null;
+    shiftId: string | null;
+    stays: bigint;
+    roomNights: bigint;
+};
+
+type RankingShiftAggregate = {
+    hotelId: string;
+    hotelName: string;
+    managerId: string;
+    managerName: string;
+    shiftId: string | null;
+    shiftNumber: number | null;
+    shiftOpenedAt: Date | null;
+    shiftStatus: ShiftStatus | null;
+    shifts: bigint;
+};
+
+type DailyLedgerAggregate = {
+    date: string;
+    entryType: LedgerEntryType;
+    isCollection: boolean;
+    amount: bigint;
+};
 const expenseEntrySelect = {
     id: true,
     hotelId: true,
@@ -266,6 +325,34 @@ export async function GET(request: NextRequest) {
             entryType: { in: [...expenseEntryTypes] },
         };
 
+        const ledgerHotelFilterSql = hotelIds.length
+            ? Prisma.sql`AND "entry"."hotelId" IN (${Prisma.join(hotelIds)})`
+            : Prisma.sql``;
+        const ledgerManagerFilterSql = managerIds.length
+            ? Prisma.sql`AND "entry"."managerId" IN (${Prisma.join(managerIds)})`
+            : Prisma.sql``;
+        const ledgerShiftFilterSql = shiftIds.length
+            ? Prisma.sql`AND "entry"."shiftId" IN (${Prisma.join(shiftIds)})`
+            : Prisma.sql``;
+        const stayHotelFilterSql = hotelIds.length
+            ? Prisma.sql`AND "stay"."hotelId" IN (${Prisma.join(hotelIds)})`
+            : Prisma.sql``;
+        const stayManagerFilterSql = managerIds.length
+            ? Prisma.sql`AND "shift"."managerId" IN (${Prisma.join(managerIds)})`
+            : Prisma.sql``;
+        const stayShiftFilterSql = shiftIds.length
+            ? Prisma.sql`AND "stay"."shiftId" IN (${Prisma.join(shiftIds)})`
+            : Prisma.sql``;
+        const shiftHotelFilterSql = hotelIds.length
+            ? Prisma.sql`AND "shift"."hotelId" IN (${Prisma.join(hotelIds)})`
+            : Prisma.sql``;
+        const shiftManagerFilterSql = managerIds.length
+            ? Prisma.sql`AND "shift"."managerId" IN (${Prisma.join(managerIds)})`
+            : Prisma.sql``;
+        const shiftIdFilterSql = shiftIds.length
+            ? Prisma.sql`AND "shift"."id" IN (${Prisma.join(shiftIds)})`
+            : Prisma.sql``;
+
         if (searchParams.get("view") === "expenses") {
             const offset = parseBoundedInteger(searchParams.get("expenseOffset"), 0, 1_000_000);
             const limit = Math.max(1, parseBoundedInteger(searchParams.get("expenseLimit"), EXPENSE_PAGE_SIZE, EXPENSE_PAGE_SIZE_MAX));
@@ -294,33 +381,31 @@ export async function GET(request: NextRequest) {
             });
         }
 
-        const [hotelCount, totalRooms, occupiedRooms, activeShifts, lastShift, ledgerGroups, collectionEntries, targetHotels] = await prisma.$transaction([
+        const [hotelCount, totalRooms, occupiedRooms, activeShifts, lastShift, ledgerGroups, targetHotels] = await prisma.$transaction([
             prisma.hotel.count({ where: hotelFilter }),
             prisma.room.count({ where: roomHotelFilter }),
             prisma.room.count({ where: { status: RoomStatus.OCCUPIED, ...roomHotelFilter } }),
             prisma.shift.count({ where: { status: ShiftStatus.OPEN, ...shiftScopeWhere } }),
             prisma.shift.findFirst({ where: { status: ShiftStatus.OPEN, ...shiftScopeWhere }, orderBy: { openedAt: "desc" }, select: { openedAt: true } }),
-            prisma.cashEntry.groupBy({
-                by: ["entryType", "method"],
-                orderBy: { entryType: "asc" },
-                _sum: { amount: true },
-                where: ledgerWhere,
-            }),
-            prisma.cashEntry.findMany({
-                where: {
-                    ...ledgerWhere,
-                    entryType: LedgerEntryType.CASH_OUT,
-                },
-                select: {
-                    amount: true,
-                    method: true,
-                    note: true,
-                    entryType: true,
-                    expenseCategory: {
-                        select: { name: true },
-                    },
-                },
-            }),
+            prisma.$queryRaw<LedgerAggregate[]>(Prisma.sql`
+                SELECT
+                    "entry"."entryType"::text AS "entryType",
+                    "entry"."method"::text AS "method",
+                    (${collectionSqlPredicate}) AS "isCollection",
+                    SUM("entry"."amount")::bigint AS "amount"
+                FROM "CashEntry" AS "entry"
+                INNER JOIN "Hotel" AS "hotel" ON "hotel"."id" = "entry"."hotelId"
+                LEFT JOIN "ExpenseCategory" AS "category"
+                    ON "category"."id" = "entry"."expense_category_id"
+                WHERE "hotel"."country" = ${country}
+                    AND "entry"."recordedAt" >= ${startDate}
+                    AND "entry"."recordedAt" <= ${endDate}
+                    ${ledgerHotelFilterSql}
+                    ${ledgerManagerFilterSql}
+                    ${ledgerShiftFilterSql}
+                GROUP BY 1, 2, 3
+                ORDER BY 1 ASC
+            `),
             prisma.hotel.findMany({
                 where: hotelFilter,
                 select: {
@@ -381,31 +466,44 @@ export async function GET(request: NextRequest) {
         const rankingRangeStart = startDate ?? new Date(rankingRangeEnd.getTime() - 29 * 86_400_000);
         const rankingDayCount = Math.max(1, Math.ceil((rankingRangeEnd.getTime() - rankingRangeStart.getTime()) / 86_400_000));
 
-        const stayRankingWhere: Prisma.RoomStayWhereInput = {
-            hotel: { country },
-            status: { in: [StayStatus.CHECKED_IN, StayStatus.CHECKED_OUT] },
-            scheduledCheckOut: { gt: rankingRangeStart },
-            scheduledCheckIn: { lt: rankingRangeEnd },
-        };
-        if (hotelIds.length) {
-            stayRankingWhere.hotelId = { in: hotelIds };
-        }
-        if (managerIds.length) {
-            stayRankingWhere.shift = { managerId: { in: managerIds } };
-        }
-        if (shiftIds.length) {
-            stayRankingWhere.shiftId = { in: shiftIds };
-        }
+        const rankingLedgerShiftColumns = shiftIds.length
+            ? Prisma.sql`
+                "entry"."shiftId" AS "shiftId",
+                "shift"."number" AS "shiftNumber",
+                "shift"."openedAt" AS "shiftOpenedAt",
+                "shift"."status"::text AS "shiftStatus",
+            `
+            : Prisma.sql`
+                NULL::text AS "shiftId",
+                NULL::integer AS "shiftNumber",
+                NULL::timestamp AS "shiftOpenedAt",
+                NULL::text AS "shiftStatus",
+            `;
+        const rankingStayShiftColumn = shiftIds.length
+            ? Prisma.sql`"stay"."shiftId" AS "shiftId",`
+            : Prisma.sql`NULL::text AS "shiftId",`;
+        const rankingShiftColumns = shiftIds.length
+            ? Prisma.sql`
+                "shift"."id" AS "shiftId",
+                "shift"."number" AS "shiftNumber",
+                "shift"."openedAt" AS "shiftOpenedAt",
+                "shift"."status"::text AS "shiftStatus",
+            `
+            : Prisma.sql`
+                NULL::text AS "shiftId",
+                NULL::integer AS "shiftNumber",
+                NULL::timestamp AS "shiftOpenedAt",
+                NULL::text AS "shiftStatus",
+            `;
 
-        const shiftRankingWhere: Prisma.ShiftWhereInput = {
-            ...shiftScopeWhere,
-            openedAt: {
-                gte: rankingRangeStart,
-                lte: rankingRangeEnd,
-            },
-        };
-
-        const [recentExpenses, recentExpensesTotal, rankingLedgerEntries, rankingStays, rankingShifts] = await prisma.$transaction([
+        const [
+            recentExpenses,
+            recentExpensesTotal,
+            rankingLedgerEntries,
+            rankingStays,
+            rankingShifts,
+            dailyEntries,
+        ] = await prisma.$transaction([
             prisma.cashEntry.findMany({
                 where: expenseWhere,
                 orderBy: [{ recordedAt: "desc" }, { id: "desc" }],
@@ -413,93 +511,111 @@ export async function GET(request: NextRequest) {
                 select: expenseEntrySelect,
             }),
             prisma.cashEntry.count({ where: expenseWhere }),
-            prisma.cashEntry.findMany({
-                where: ledgerWhere,
-                select: {
-                    hotelId: true,
-                    managerId: true,
-                    shiftId: true,
-                    entryType: true,
-                    amount: true,
-                    note: true,
-                    expenseCategory: {
-                        select: { name: true },
-                    },
-                    hotel: {
-                        select: {
-                            id: true,
-                            name: true,
-                            currency: true,
-                        },
-                    },
-                    manager: {
-                        select: {
-                            id: true,
-                            displayName: true,
-                        },
-                    },
-                    shift: {
-                        select: {
-                            id: true,
-                            number: true,
-                            openedAt: true,
-                            status: true,
-                        },
-                    },
-                },
-            }),
-            prisma.roomStay.findMany({
-                where: stayRankingWhere,
-                select: {
-                    id: true,
-                    hotelId: true,
-                    scheduledCheckIn: true,
-                    scheduledCheckOut: true,
-                    hotel: {
-                        select: {
-                            id: true,
-                            name: true,
-                            currency: true,
-                        },
-                    },
-                    shift: {
-                        select: {
-                            id: true,
-                            number: true,
-                            managerId: true,
-                            manager: {
-                                select: {
-                                    id: true,
-                                    displayName: true,
-                                },
-                            },
-                        },
-                    },
-                },
-            }),
-            prisma.shift.findMany({
-                where: shiftRankingWhere,
-                select: {
-                    id: true,
-                    number: true,
-                    openedAt: true,
-                    status: true,
-                    hotelId: true,
-                    managerId: true,
-                    hotel: {
-                        select: {
-                            id: true,
-                            name: true,
-                        },
-                    },
-                    manager: {
-                        select: {
-                            id: true,
-                            displayName: true,
-                        },
-                    },
-                },
-            }),
+            prisma.$queryRaw<RankingLedgerAggregate[]>(Prisma.sql`
+                SELECT
+                    "entry"."hotelId" AS "hotelId",
+                    "hotel"."name" AS "hotelName",
+                    "hotel"."currency" AS "currency",
+                    "entry"."managerId" AS "managerId",
+                    "manager"."displayName" AS "managerName",
+                    ${rankingLedgerShiftColumns}
+                    "entry"."entryType"::text AS "entryType",
+                    "entry"."method"::text AS "method",
+                    (${collectionSqlPredicate}) AS "isCollection",
+                    SUM("entry"."amount")::bigint AS "amount"
+                FROM "CashEntry" AS "entry"
+                INNER JOIN "Hotel" AS "hotel" ON "hotel"."id" = "entry"."hotelId"
+                LEFT JOIN "User" AS "manager" ON "manager"."id" = "entry"."managerId"
+                LEFT JOIN "Shift" AS "shift" ON "shift"."id" = "entry"."shiftId"
+                LEFT JOIN "ExpenseCategory" AS "category"
+                    ON "category"."id" = "entry"."expense_category_id"
+                WHERE "hotel"."country" = ${country}
+                    AND "entry"."recordedAt" >= ${rankingRangeStart}
+                    AND "entry"."recordedAt" <= ${rankingRangeEnd}
+                    ${ledgerHotelFilterSql}
+                    ${ledgerManagerFilterSql}
+                    ${ledgerShiftFilterSql}
+                GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12
+            `),
+            prisma.$queryRaw<RankingStayAggregate[]>(Prisma.sql`
+                SELECT
+                    "stay"."hotelId" AS "hotelId",
+                    "hotel"."name" AS "hotelName",
+                    "hotel"."currency" AS "currency",
+                    "shift"."managerId" AS "managerId",
+                    "manager"."displayName" AS "managerName",
+                    ${rankingStayShiftColumn}
+                    COUNT(*)::bigint AS "stays",
+                    COALESCE(SUM(
+                        CASE
+                            WHEN LEAST("stay"."scheduledCheckOut", ${rankingRangeEnd})
+                                <= GREATEST("stay"."scheduledCheckIn", ${rankingRangeStart})
+                                THEN 0
+                            ELSE GREATEST(
+                                1,
+                                CEIL(
+                                    EXTRACT(EPOCH FROM (
+                                        LEAST("stay"."scheduledCheckOut", ${rankingRangeEnd})
+                                        - GREATEST("stay"."scheduledCheckIn", ${rankingRangeStart})
+                                    )) / 86400.0
+                                )
+                            )
+                        END
+                    ), 0)::bigint AS "roomNights"
+                FROM "RoomStay" AS "stay"
+                INNER JOIN "Hotel" AS "hotel" ON "hotel"."id" = "stay"."hotelId"
+                LEFT JOIN "Shift" AS "shift" ON "shift"."id" = "stay"."shiftId"
+                LEFT JOIN "User" AS "manager" ON "manager"."id" = "shift"."managerId"
+                WHERE "hotel"."country" = ${country}
+                    AND "stay"."status" IN ('CHECKED_IN'::"StayStatus", 'CHECKED_OUT'::"StayStatus")
+                    AND "stay"."scheduledCheckOut" > ${rankingRangeStart}
+                    AND "stay"."scheduledCheckIn" < ${rankingRangeEnd}
+                    ${stayHotelFilterSql}
+                    ${stayManagerFilterSql}
+                    ${stayShiftFilterSql}
+                GROUP BY 1, 2, 3, 4, 5, 6
+            `),
+            prisma.$queryRaw<RankingShiftAggregate[]>(Prisma.sql`
+                SELECT
+                    "shift"."hotelId" AS "hotelId",
+                    "hotel"."name" AS "hotelName",
+                    "shift"."managerId" AS "managerId",
+                    "manager"."displayName" AS "managerName",
+                    ${rankingShiftColumns}
+                    COUNT(*)::bigint AS "shifts"
+                FROM "Shift" AS "shift"
+                INNER JOIN "Hotel" AS "hotel" ON "hotel"."id" = "shift"."hotelId"
+                INNER JOIN "User" AS "manager" ON "manager"."id" = "shift"."managerId"
+                WHERE "hotel"."country" = ${country}
+                    AND "shift"."openedAt" >= ${rankingRangeStart}
+                    AND "shift"."openedAt" <= ${rankingRangeEnd}
+                    ${shiftHotelFilterSql}
+                    ${shiftManagerFilterSql}
+                    ${shiftIdFilterSql}
+                GROUP BY 1, 2, 3, 4, 5, 6, 7, 8
+            `),
+            prisma.$queryRaw<DailyLedgerAggregate[]>(Prisma.sql`
+                SELECT
+                    TO_CHAR(
+                        (("entry"."recordedAt" AT TIME ZONE 'UTC') AT TIME ZONE ${countryConfig.timezone})::date,
+                        'YYYY-MM-DD'
+                    ) AS "date",
+                    "entry"."entryType"::text AS "entryType",
+                    (${collectionSqlPredicate}) AS "isCollection",
+                    SUM("entry"."amount")::bigint AS "amount"
+                FROM "CashEntry" AS "entry"
+                INNER JOIN "Hotel" AS "hotel" ON "hotel"."id" = "entry"."hotelId"
+                LEFT JOIN "ExpenseCategory" AS "category"
+                    ON "category"."id" = "entry"."expense_category_id"
+                WHERE "hotel"."country" = ${country}
+                    AND "entry"."recordedAt" >= ${startDate}
+                    AND "entry"."recordedAt" <= ${endDate}
+                    ${ledgerHotelFilterSql}
+                    ${ledgerManagerFilterSql}
+                    ${ledgerShiftFilterSql}
+                GROUP BY 1, 2, 3
+                ORDER BY 1 ASC
+            `),
         ]);
 
         /*
@@ -626,18 +742,19 @@ export async function GET(request: NextRequest) {
 
         const applyRankingAmount = (
             bucket: { revenue: number; expenses: number; payouts: number; collections: number; adjustments: number },
-            entry: (typeof rankingLedgerEntries)[number]
+            entry: Pick<RankingLedgerAggregate, "entryType" | "isCollection">,
+            amount: number,
         ) => {
             if (entry.entryType === LedgerEntryType.CASH_IN) {
-                bucket.revenue += entry.amount;
-            } else if (isCollectionLedgerEntry(entry)) {
-                bucket.collections += entry.amount;
+                bucket.revenue += amount;
+            } else if (entry.isCollection) {
+                bucket.collections += amount;
             } else if (entry.entryType === LedgerEntryType.CASH_OUT) {
-                bucket.expenses += entry.amount;
+                bucket.expenses += amount;
             } else if (entry.entryType === LedgerEntryType.MANAGER_PAYOUT) {
-                bucket.payouts += entry.amount;
+                bucket.payouts += amount;
             } else if (entry.entryType === LedgerEntryType.ADJUSTMENT) {
-                bucket.adjustments += entry.amount;
+                bucket.adjustments += amount;
             }
         };
 
@@ -646,49 +763,60 @@ export async function GET(request: NextRequest) {
         }
 
         for (const entry of rankingLedgerEntries) {
-            const hotelBucket = ensureHotelBucket(entry.hotel);
-            const managerBucket = entry.managerId && entry.manager ? ensureManagerBucket(entry.manager) : null;
-            const managerHotelBucket = entry.managerId && entry.manager ? ensureManagerHotelBucket(entry.hotel, entry.manager) : null;
+            const hotel = { id: entry.hotelId, name: entry.hotelName, currency: entry.currency };
+            const manager = entry.managerId && entry.managerName !== null
+                ? { id: entry.managerId, displayName: entry.managerName }
+                : null;
+            const amount = Number(entry.amount);
+            const hotelBucket = ensureHotelBucket(hotel);
+            const managerBucket = manager ? ensureManagerBucket(manager) : null;
+            const managerHotelBucket = manager ? ensureManagerHotelBucket(hotel, manager) : null;
             if (managerBucket) {
-                managerBucket.hotels.add(entry.hotel.name);
+                managerBucket.hotels.add(entry.hotelName);
             }
 
-            applyRankingAmount(hotelBucket, entry);
+            applyRankingAmount(hotelBucket, entry, amount);
             if (managerBucket) {
-                applyRankingAmount(managerBucket, entry);
+                applyRankingAmount(managerBucket, entry, amount);
             }
             if (managerHotelBucket) {
-                applyRankingAmount(managerHotelBucket, entry);
+                applyRankingAmount(managerHotelBucket, entry, amount);
             }
         }
 
         for (const stay of rankingStays) {
-            const nights = overlapNights(stay.scheduledCheckIn, stay.scheduledCheckOut, rankingRangeStart, rankingRangeEnd);
-            const hotelBucket = ensureHotelBucket(stay.hotel);
-            hotelBucket.stays += 1;
+            const hotel = { id: stay.hotelId, name: stay.hotelName, currency: stay.currency };
+            const stayCount = Number(stay.stays);
+            const nights = Number(stay.roomNights);
+            const hotelBucket = ensureHotelBucket(hotel);
+            hotelBucket.stays += stayCount;
             hotelBucket.roomNights += nights;
 
-            if (stay.shift?.managerId && stay.shift.manager) {
-                const managerBucket = ensureManagerBucket(stay.shift.manager);
-                const managerHotelBucket = ensureManagerHotelBucket(stay.hotel, stay.shift.manager);
-                managerBucket.hotels.add(stay.hotel.name);
-                managerBucket.stays += 1;
+            if (stay.managerId && stay.managerName !== null) {
+                const manager = { id: stay.managerId, displayName: stay.managerName };
+                const managerBucket = ensureManagerBucket(manager);
+                const managerHotelBucket = ensureManagerHotelBucket(hotel, manager);
+                managerBucket.hotels.add(stay.hotelName);
+                managerBucket.stays += stayCount;
                 managerBucket.roomNights += nights;
-                managerHotelBucket.stays += 1;
+                managerHotelBucket.stays += stayCount;
                 managerHotelBucket.roomNights += nights;
             }
         }
 
         for (const shift of rankingShifts) {
+            const shiftCount = Number(shift.shifts);
             const hotelBucket = hotelRankBuckets.get(shift.hotelId);
             if (hotelBucket) {
-                hotelBucket.shifts += 1;
+                hotelBucket.shifts += shiftCount;
             }
-            const managerBucket = ensureManagerBucket(shift.manager);
-            const managerHotelBucket = ensureManagerHotelBucket(shift.hotel, shift.manager);
-            managerBucket.hotels.add(shift.hotel.name);
-            managerBucket.shifts += 1;
-            managerHotelBucket.shifts += 1;
+            const hotel = { id: shift.hotelId, name: shift.hotelName };
+            const manager = { id: shift.managerId, displayName: shift.managerName };
+            const managerBucket = ensureManagerBucket(manager);
+            const managerHotelBucket = ensureManagerHotelBucket(hotel, manager);
+            managerBucket.hotels.add(shift.hotelName);
+            managerBucket.shifts += shiftCount;
+            managerHotelBucket.shifts += shiftCount;
         }
 
         const rankingManagerIds = Array.from(managerRankBuckets.keys());
@@ -892,29 +1020,22 @@ export async function GET(request: NextRequest) {
         const collectionTotals = createBreakdown();
 
         for (const group of ledgerGroups) {
-            const amount = group._sum?.amount ?? 0;
+            const amount = Number(group.amount);
+            if (group.isCollection) {
+                collectionTotals.total += amount;
+                if (group.method === PaymentMethod.CASH) {
+                    collectionTotals.cash += amount;
+                } else if (group.method === PaymentMethod.CARD) {
+                    collectionTotals.card += amount;
+                }
+                continue;
+            }
             const bucket = ledgerTotals[group.entryType];
             bucket.total += amount;
             if (group.method === PaymentMethod.CASH) {
                 bucket.cash += amount;
             } else if (group.method === PaymentMethod.CARD) {
                 bucket.card += amount;
-            }
-        }
-
-        for (const entry of collectionEntries) {
-            if (!isCollectionLedgerEntry(entry)) {
-                continue;
-            }
-            const bucket = ledgerTotals[LedgerEntryType.CASH_OUT];
-            bucket.total -= entry.amount;
-            collectionTotals.total += entry.amount;
-            if (entry.method === PaymentMethod.CASH) {
-                bucket.cash -= entry.amount;
-                collectionTotals.cash += entry.amount;
-            } else if (entry.method === PaymentMethod.CARD) {
-                bucket.card -= entry.amount;
-                collectionTotals.card += entry.amount;
             }
         }
 
@@ -1033,33 +1154,18 @@ export async function GET(request: NextRequest) {
                 : "текущие расчетные периоды по каждому объекту";
 
         /* ── Daily series for line chart ── */
-        const dailyEntries = await prisma.cashEntry.findMany({
-            where: ledgerWhere,
-            select: {
-                entryType: true,
-                amount: true,
-                method: true,
-                note: true,
-                recordedAt: true,
-                expenseCategory: {
-                    select: { name: true },
-                },
-            },
-            orderBy: { recordedAt: "asc" },
-        });
-
         const dayMap = new Map<string, { cashIn: number; cashOut: number; collections: number }>();
         for (const row of dailyEntries) {
-            const day = toDateKeyInTimeZone(row.recordedAt, countryConfig.timezone);
-            const entry = dayMap.get(day) ?? { cashIn: 0, cashOut: 0, collections: 0 };
+            const amount = Number(row.amount);
+            const entry = dayMap.get(row.date) ?? { cashIn: 0, cashOut: 0, collections: 0 };
             if (row.entryType === LedgerEntryType.CASH_IN) {
-                entry.cashIn += row.amount;
-            } else if (isCollectionLedgerEntry(row)) {
-                entry.collections += row.amount;
+                entry.cashIn += amount;
+            } else if (row.isCollection) {
+                entry.collections += amount;
             } else if (row.entryType === LedgerEntryType.CASH_OUT || row.entryType === LedgerEntryType.MANAGER_PAYOUT) {
-                entry.cashOut += row.amount;
+                entry.cashOut += amount;
             }
-            dayMap.set(day, entry);
+            dayMap.set(row.date, entry);
         }
 
         // Preserve calendar continuity for charts: days without ledger entries
@@ -1098,14 +1204,15 @@ export async function GET(request: NextRequest) {
 
         if (shiftIds.length > 0) {
             for (const shift of rankingShifts) {
-                shiftBreakdownMap.set(shift.id, {
-                    id: shift.id,
-                    number: shift.number,
-                    openedAt: shift.openedAt,
-                    status: shift.status,
+                if (!shift.shiftId || shift.shiftNumber == null || !shift.shiftOpenedAt || !shift.shiftStatus) continue;
+                shiftBreakdownMap.set(shift.shiftId, {
+                    id: shift.shiftId,
+                    number: shift.shiftNumber,
+                    openedAt: shift.shiftOpenedAt,
+                    status: shift.shiftStatus,
                     hotelId: shift.hotelId,
-                    hotelName: shift.hotel.name,
-                    managerName: shift.manager.displayName,
+                    hotelName: shift.hotelName,
+                    managerName: shift.managerName,
                     cashIn: 0,
                     cashOut: 0,
                     collections: 0,
@@ -1115,15 +1222,15 @@ export async function GET(request: NextRequest) {
                 });
             }
             for (const entry of rankingLedgerEntries) {
-                if (!entry.shiftId || !entry.shift) continue;
+                if (!entry.shiftId || entry.shiftNumber == null || !entry.shiftOpenedAt || !entry.shiftStatus) continue;
                 const bucket = shiftBreakdownMap.get(entry.shiftId) ?? {
                     id: entry.shiftId,
-                    number: entry.shift.number,
-                    openedAt: entry.shift.openedAt,
-                    status: entry.shift.status,
+                    number: entry.shiftNumber,
+                    openedAt: entry.shiftOpenedAt,
+                    status: entry.shiftStatus,
                     hotelId: entry.hotelId,
-                    hotelName: entry.hotel.name,
-                    managerName: entry.manager?.displayName ?? "Менеджер",
+                    hotelName: entry.hotelName,
+                    managerName: entry.managerName ?? "Менеджер",
                     cashIn: 0,
                     cashOut: 0,
                     collections: 0,
@@ -1131,17 +1238,18 @@ export async function GET(request: NextRequest) {
                     adjustments: 0,
                     stays: 0,
                 };
-                if (entry.entryType === LedgerEntryType.CASH_IN) bucket.cashIn += entry.amount;
-                else if (isCollectionLedgerEntry(entry)) bucket.collections += entry.amount;
-                else if (entry.entryType === LedgerEntryType.CASH_OUT) bucket.cashOut += entry.amount;
-                else if (entry.entryType === LedgerEntryType.MANAGER_PAYOUT) bucket.payouts += entry.amount;
-                else if (entry.entryType === LedgerEntryType.ADJUSTMENT) bucket.adjustments += entry.amount;
+                const amount = Number(entry.amount);
+                if (entry.entryType === LedgerEntryType.CASH_IN) bucket.cashIn += amount;
+                else if (entry.isCollection) bucket.collections += amount;
+                else if (entry.entryType === LedgerEntryType.CASH_OUT) bucket.cashOut += amount;
+                else if (entry.entryType === LedgerEntryType.MANAGER_PAYOUT) bucket.payouts += amount;
+                else if (entry.entryType === LedgerEntryType.ADJUSTMENT) bucket.adjustments += amount;
                 shiftBreakdownMap.set(entry.shiftId, bucket);
             }
             for (const stay of rankingStays) {
-                if (!stay.shift?.id) continue;
-                const bucket = shiftBreakdownMap.get(stay.shift.id);
-                if (bucket) bucket.stays += 1;
+                if (!stay.shiftId) continue;
+                const bucket = shiftBreakdownMap.get(stay.shiftId);
+                if (bucket) bucket.stays += Number(stay.stays);
             }
         }
         const shiftBreakdowns = Array.from(shiftBreakdownMap.values())

@@ -9,7 +9,7 @@ import { calculateBonusFromTiers } from '@/lib/bonus';
 import { getCountryFromRequest } from '@/lib/server/request-country';
 import { calculateManagerPayout } from '@/lib/manager-payout';
 import { sanitizeExtranetNames } from '@/lib/stays';
-import { isStayIncomeNote } from '@/lib/ledger';
+import { isStayIncomeNote, STAY_INCOME_PREFIXES } from '@/lib/ledger';
 import { hasConfiguredPin } from '@/lib/pin';
 import { httpUrlSchema } from '@/lib/http-url';
 
@@ -29,6 +29,10 @@ const collectionCandidateFilters: Prisma.CashEntryWhereInput[] = COLLECTION_SEAR
     { note: { contains: term, mode: 'insensitive' } },
     { expenseCategory: { name: { contains: term, mode: 'insensitive' } } }
 ]);
+
+const stayIncomeFilters: Prisma.CashEntryWhereInput[] = STAY_INCOME_PREFIXES.map((prefix) => ({
+    note: { contains: prefix, mode: 'insensitive' }
+}));
 
 const stayShiftSelect = {
     id: true,
@@ -587,12 +591,45 @@ export async function GET(_request: NextRequest, { params }: { params: Promise<{
             return new NextResponse(`Board range must not exceed ${MAX_BOARD_RANGE_DAYS} days`, { status: 400 });
         }
 
-        const [operationalRoomStays, ledgerGroups, collectionTotal, shiftLedgerGroups, bonusTiers, stayIncomeEntriesByShift, pendingOnlineGroups, postpaidCandidateStays, prepaidBookingAggregate, prepaidBookingPreview] = await prisma.$transaction([
+        const postpaidBalanceWhere: Prisma.RoomStayWhereInput = {
+            hotelId,
+            status: { in: [StayStatus.CHECKED_IN, StayStatus.CHECKED_OUT] },
+            totalAmount: { gt: 0 },
+            OR: [
+                { amountPaid: null },
+                { amountPaid: { lt: prisma.roomStay.fields.totalAmount } }
+            ]
+        };
+        const tariffPendingWhere: Prisma.RoomStayWhereInput = {
+            hotelId,
+            status: { in: [StayStatus.CHECKED_IN, StayStatus.CHECKED_OUT] },
+            tariffPending: true,
+        };
+
+        const [
+            operationalRoomStays,
+            ledgerGroups,
+            collectionTotal,
+            shiftLedgerGroups,
+            bonusTiers,
+            stayIncomeGroupsByShift,
+            pendingOnlineAggregate,
+            pendingOnlineGroups,
+            postpaidBalanceAggregate,
+            postpaidBalanceGroups,
+            tariffPendingCount,
+            tariffPendingGroups,
+            prepaidBookingAggregate,
+            prepaidBookingPreview,
+        ] = await prisma.$transaction([
             prisma.roomStay.findMany({
                 where: {
                     hotelId,
                     OR: [
-                        { status: StayStatus.CHECKED_IN },
+                        {
+                            status: StayStatus.CHECKED_IN,
+                            currentRoom: { is: { hotelId } },
+                        },
                         {
                             status: StayStatus.SCHEDULED,
                             scheduledCheckIn: { lt: boardEnd },
@@ -631,48 +668,62 @@ export async function GET(_request: NextRequest, { params }: { params: Promise<{
                 orderBy: { threshold: 'asc' },
                 select: { id: true, threshold: true, bonus: true, bonusPct: true }
             }),
-            prisma.cashEntry.findMany({
+            prisma.cashEntry.groupBy({
+                by: ['shiftId', 'note'],
+                orderBy: [{ shiftId: 'asc' }, { note: 'asc' }],
                 where: {
                     hotelId,
                     shiftId: { in: visibleShiftIds },
                     entryType: LedgerEntryType.CASH_IN,
+                    OR: stayIncomeFilters,
                 },
-                select: { shiftId: true, amount: true, note: true },
+                _sum: { amount: true },
             }),
-            prisma.roomStay.groupBy({
-                by: ['shiftId'],
-                orderBy: { shiftId: 'asc' },
+            prisma.roomStay.aggregate({
                 where: {
                     hotelId,
                     onlinePaid: { gt: 0 }
                 },
                 _sum: { onlinePaid: true },
             }),
-            prisma.roomStay.findMany({
+            prisma.roomStay.groupBy({
+                by: ['shiftId'],
+                orderBy: { shiftId: 'asc' },
                 where: {
                     hotelId,
-                    status: { in: [StayStatus.CHECKED_IN, StayStatus.CHECKED_OUT] },
-                    OR: [
-                        { tariffPending: true },
-                        {
-                            AND: [
-                                { totalAmount: { gt: 0 } },
-                                {
-                                    OR: [
-                                        { amountPaid: null },
-                                        { amountPaid: { lt: prisma.roomStay.fields.totalAmount } }
-                                    ]
-                                }
-                            ]
-                        }
-                    ]
+                    shiftId: { in: visibleShiftIds },
+                    onlinePaid: { gt: 0 }
                 },
-                select: {
-                    shiftId: true,
+                _sum: { onlinePaid: true },
+            }),
+            prisma.roomStay.aggregate({
+                where: postpaidBalanceWhere,
+                _sum: {
                     totalAmount: true,
                     amountPaid: true,
-                    tariffPending: true,
                 },
+            }),
+            prisma.roomStay.groupBy({
+                by: ['shiftId'],
+                orderBy: { shiftId: 'asc' },
+                where: {
+                    ...postpaidBalanceWhere,
+                    shiftId: { in: visibleShiftIds },
+                },
+                _sum: {
+                    totalAmount: true,
+                    amountPaid: true,
+                },
+            }),
+            prisma.roomStay.count({ where: tariffPendingWhere }),
+            prisma.roomStay.groupBy({
+                by: ['shiftId'],
+                orderBy: { shiftId: 'asc' },
+                where: {
+                    ...tariffPendingWhere,
+                    shiftId: { in: visibleShiftIds },
+                },
+                _count: { _all: true },
             }),
             prisma.roomStay.aggregate({
                 where: {
@@ -773,9 +824,12 @@ export async function GET(_request: NextRequest, { params }: { params: Promise<{
 
         const shiftStayRevenue = new Map<string, number>();
         const shiftPendingOnline = new Map<string, number>();
-        for (const entry of stayIncomeEntriesByShift) {
-            if (!entry.shiftId || !isStayIncomeNote(entry.note)) continue;
-            shiftStayRevenue.set(entry.shiftId, (shiftStayRevenue.get(entry.shiftId) ?? 0) + entry.amount);
+        for (const group of stayIncomeGroupsByShift) {
+            if (!group.shiftId || !isStayIncomeNote(group.note)) continue;
+            shiftStayRevenue.set(
+                group.shiftId,
+                (shiftStayRevenue.get(group.shiftId) ?? 0) + (group._sum?.amount ?? 0)
+            );
         }
         for (const group of pendingOnlineGroups) {
             if (group.shiftId) {
@@ -788,28 +842,27 @@ export async function GET(_request: NextRequest, { params }: { params: Promise<{
             return calculateBonusFromTiers(revenue, bonusTiers);
         };
 
-        const pendingOnlineTotal = pendingOnlineGroups.reduce(
-            (total, group) => total + (group._sum?.onlinePaid ?? 0),
+        const pendingOnlineTotal = pendingOnlineAggregate._sum.onlinePaid ?? 0;
+        const pendingPostpaidTotal = Math.max(
+            (postpaidBalanceAggregate._sum.totalAmount ?? 0) - (postpaidBalanceAggregate._sum.amountPaid ?? 0),
             0
         );
-        const pendingPostpaidStays = postpaidCandidateStays
-            .map((stay) => ({
-                ...stay,
-                pendingPostpaidAmount: Math.max((stay.totalAmount ?? 0) - (stay.amountPaid ?? 0), 0)
-            }))
-            .filter((stay) => stay.tariffPending || stay.pendingPostpaidAmount > 0);
-        const pendingPostpaidTotal = pendingPostpaidStays.reduce((total, stay) => total + stay.pendingPostpaidAmount, 0);
-        const tariffPendingCount = pendingPostpaidStays.filter((stay) => stay.tariffPending).length;
         const shiftPendingPostpaid = new Map<string, number>();
         const shiftTariffPending = new Map<string, number>();
 
-        for (const stay of pendingPostpaidStays) {
-            if (!stay.shiftId) {
+        for (const group of postpaidBalanceGroups) {
+            if (!group.shiftId) {
                 continue;
             }
-            shiftPendingPostpaid.set(stay.shiftId, (shiftPendingPostpaid.get(stay.shiftId) ?? 0) + stay.pendingPostpaidAmount);
-            if (stay.tariffPending) {
-                shiftTariffPending.set(stay.shiftId, (shiftTariffPending.get(stay.shiftId) ?? 0) + 1);
+            shiftPendingPostpaid.set(
+                group.shiftId,
+                Math.max((group._sum?.totalAmount ?? 0) - (group._sum?.amountPaid ?? 0), 0)
+            );
+        }
+        for (const group of tariffPendingGroups) {
+            if (group.shiftId) {
+                const count = typeof group._count === 'object' ? group._count?._all ?? 0 : 0;
+                shiftTariffPending.set(group.shiftId, count);
             }
         }
 

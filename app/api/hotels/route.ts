@@ -9,7 +9,6 @@ import { parseDateOnly, parseInputValue } from '@/lib/timezone';
 import { assertAdmin } from '@/lib/permissions';
 import { handleApiError } from '@/lib/server/errors';
 import { LedgerEntryType, PaymentMethod, Prisma, RoomStatus, ShiftStatus, UserRole } from '@prisma/client';
-import { isCollectionLedgerEntry } from '@/lib/ledger';
 import { hasConfiguredPin } from '@/lib/pin';
 import { httpUrlSchema } from '@/lib/http-url';
 
@@ -311,7 +310,7 @@ export async function GET(request: NextRequest) {
             },
         };
 
-        const [roomStatusGroups, ledgerGroups, collectionEntries, recentExpenseEntries] = await Promise.all([
+        const [roomStatusGroups, ledgerGroups, collectionGroups, recentExpenseEntries] = await Promise.all([
             prisma.room.groupBy({
                 by: ['hotelId', 'status'],
                 where: { hotelId: { in: scopedHotelIds } },
@@ -322,22 +321,14 @@ export async function GET(request: NextRequest) {
                 _sum: { amount: true },
                 where: ledgerWhere
             }),
-            prisma.cashEntry.findMany({
+            prisma.cashEntry.groupBy({
+                by: ['hotelId', 'method'],
                 where: {
                     ...ledgerWhere,
                     entryType: LedgerEntryType.CASH_OUT,
                     OR: collectionCandidateFilters,
                 },
-                select: {
-                    hotelId: true,
-                    amount: true,
-                    method: true,
-                    note: true,
-                    entryType: true,
-                    expenseCategory: {
-                        select: { name: true },
-                    },
-                },
+                _sum: { amount: true },
             }),
             prisma.cashEntry.findMany({
                 where: {
@@ -402,25 +393,23 @@ export async function GET(request: NextRequest) {
         }
 
         const collectionTotalsMap = new Map<string, number>();
-        for (const entry of collectionEntries) {
-            if (!isCollectionLedgerEntry(entry)) {
-                continue;
-            }
+        for (const group of collectionGroups) {
+            const amount = group._sum.amount ?? 0;
             collectionTotalsMap.set(
-                entry.hotelId,
-                (collectionTotalsMap.get(entry.hotelId) ?? 0) + entry.amount
+                group.hotelId,
+                (collectionTotalsMap.get(group.hotelId) ?? 0) + amount
             );
-            const summary = ledgerMap.get(entry.hotelId) ?? (() => {
+            const summary = ledgerMap.get(group.hotelId) ?? (() => {
                 const fresh = defaultLedger();
-                ledgerMap.set(entry.hotelId, fresh);
+                ledgerMap.set(group.hotelId, fresh);
                 return fresh;
             })();
             const bucket = summary[LedgerEntryType.CASH_OUT];
-            bucket.total -= entry.amount;
-            if (entry.method === PaymentMethod.CASH) {
-                bucket.cash -= entry.amount;
-            } else if (entry.method === PaymentMethod.CARD) {
-                bucket.card -= entry.amount;
+            bucket.total -= amount;
+            if (group.method === PaymentMethod.CASH) {
+                bucket.cash -= amount;
+            } else if (group.method === PaymentMethod.CARD) {
+                bucket.card -= amount;
             }
         }
 

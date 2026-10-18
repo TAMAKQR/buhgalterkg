@@ -124,7 +124,8 @@ npm run build
    - Add `DATABASE_URL`, authentication secrets and the tokens for enabled integrations in the Render dashboard.
    - For Telegram webhooks preferably set unique random 32+ byte values in `TELEGRAM_WEBHOOK_SECRET` and `GUEST_TELEGRAM_WEBHOOK_SECRET`; register the matching values as Telegram `secret_token`. If an explicit secret is omitted, the service can derive a stable fallback from the corresponding bot token, but Telegram must still be registered with that matching value.
    - For AI analysis set `OPENAI_API_KEY` and `OPENAI_MODEL=gpt-5.4-mini`.
-   - Keep `PRISMA_LOG_QUERIES=false` in production.
+   - Keep `PRISMA_LOG_QUERIES=false` in production. `PRISMA_CONNECTION_LIMIT=5` is a safe starting point for a 512 MB web-service instance.
+   - Set the Render health-check path to `/api/health`; it is a lightweight liveness check and does not query the database.
 
 3. **Prisma Migrations**
    - Run `npx prisma migrate deploy` during deployment (Render build command) to apply schema changes.
