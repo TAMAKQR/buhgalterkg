@@ -33,7 +33,7 @@ import {
     type ManagerOfflineScope,
     type OfflineOperation
 } from '@/lib/offline';
-import { ArrowRightLeft, Banknote, BedDouble, CalendarPlus, Camera, CheckCircle2, ClipboardCheck, Eye, EyeOff, History, LogIn, LogOut, PanelLeftClose, PanelLeftOpen, Pencil, QrCode, Search, Sparkles, Users, WalletCards } from 'lucide-react';
+import { ArrowRightLeft, Banknote, BedDouble, CalendarPlus, Camera, CheckCircle2, ClipboardCheck, Eye, EyeOff, LogIn, LogOut, PanelLeftClose, PanelLeftOpen, Pencil, QrCode, Search, Sparkles, Users, WalletCards } from 'lucide-react';
 import jsQR from 'jsqr';
 import { AiAnalysisModal, type AiShiftAnalysisResponse } from '@/components/modules/ai-analysis-modal';
 
@@ -1494,8 +1494,7 @@ export const ManagerScreen = ({ user, onLogout }: { user: SessionUser; onLogout?
     const panelTabs: Array<{ id: PanelKey; label: string; hint?: string; icon: typeof BedDouble }> = [
         { id: 'rooms', label: 'Номера', hint: `${occupiedCount}/${sortedRooms.length}`, icon: BedDouble },
         { id: 'shift', label: data?.shift ? `Смена №${data.shift.number}` : 'Принять смену', icon: ClipboardCheck },
-        { id: 'cash', label: 'Касса', icon: WalletCards },
-        { id: 'history', label: 'История', icon: History }
+        { id: 'cash', label: 'Касса', icon: WalletCards }
     ];
     const panelMeta: Record<PanelKey, { description: string }> = {
         rooms: { description: 'Номера и брони' },
@@ -4520,143 +4519,11 @@ export const ManagerScreen = ({ user, onLogout }: { user: SessionUser; onLogout?
                                                 </div>
                                             </div>
 
-                                            <div className="space-y-4">
-                                                <div className="flex flex-wrap items-center justify-between gap-3">
-                                                    <h3 className="text-sm font-semibold uppercase tracking-widest text-white/60">
-                                                        История смен
-                                                    </h3>
-                                                    <div className="flex gap-2">
-                                                        <Button
-                                                            type="button"
-                                                            size="sm"
-                                                            variant="ghost"
-                                                            onClick={() => refreshProfile()}
-                                                            disabled={isProfileLoading}
-                                                        >
-                                                            Обновить
-                                                        </Button>
-                                                        {data?.shift && (
-                                                            <Button type="button" size="sm" variant="secondary" onClick={() => handleProfileCloseShift()}>
-                                                                Закрыть смену
-                                                            </Button>
-                                                        )}
-                                                    </div>
-                                                </div>
-                                                <div className="grid gap-3 md:grid-cols-3">
-                                                    <div className="space-y-1">
-                                                        <label className="text-xs uppercase tracking-widest text-white/40">Статус</label>
-                                                        <Select
-                                                            className="bg-white text-slate-900 dark:bg-ink dark:text-white"
-                                                            value={historyStatus}
-                                                            onChange={(event) => setHistoryStatus(event.target.value as 'ALL' | 'OPEN' | 'CLOSED')}
-                                                        >
-                                                            <option value="ALL">Все смены</option>
-                                                            <option value="OPEN">Активные</option>
-                                                            <option value="CLOSED">Архив</option>
-                                                        </Select>
-                                                    </div>
-                                                    <div className="space-y-1">
-                                                        <label className="text-xs uppercase tracking-widest text-white/40">С даты</label>
-                                                        <Input
-                                                            type="date"
-                                                            value={historyFromDate}
-                                                            onChange={(event) => setHistoryFromDate(event.target.value)}
-                                                            className=" text-white"
-                                                        />
-                                                    </div>
-                                                    <div className="space-y-1">
-                                                        <label className="text-xs uppercase tracking-widest text-white/40">До даты</label>
-                                                        <Input
-                                                            type="date"
-                                                            value={historyToDate}
-                                                            onChange={(event) => setHistoryToDate(event.target.value)}
-                                                            className=" text-white"
-                                                        />
-                                                    </div>
-                                                </div>
-                                                <div className="space-y-1">
-                                                    <label className="text-xs uppercase tracking-widest text-white/40">Выберите смену</label>
-                                                    <Select
-                                                        className="bg-white text-slate-900 dark:bg-ink dark:text-white"
-                                                        value={selectedShiftId}
-                                                        onChange={(event) => setSelectedShiftId(event.target.value)}
-                                                        disabled={!filteredProfileShifts.length}
-                                                    >
-                                                        <option value="">
-                                                            {filteredProfileShifts.length ? 'Выберите смену' : 'Нет смен под выбранные фильтры'}
-                                                        </option>
-                                                        {filteredProfileShifts.map((shift) => (
-                                                            <option key={shift.id} value={shift.id}>
-                                                                {shift.status === 'OPEN' ? 'Активная' : 'Архив'} №{shift.number} • {formatDateTime(shift.openedAt, hotelTz)}
-                                                            </option>
-                                                        ))}
-                                                    </Select>
-                                                </div>
-                                                {selectedShift ? (
-                                                    <div className="rounded-xl bg-white/[0.04] p-4 text-sm text-white/80">
-                                                        <div className="flex flex-wrap items-start justify-between gap-3">
-                                                            <div>
-                                                                <p className="text-xs uppercase tracking-widest text-white/40">
-                                                                    Смена №{selectedShift.number}
-                                                                </p>
-                                                                <p>{formatDateTime(selectedShift.openedAt, hotelTz)}</p>
-                                                                {selectedShift.closedAt && (
-                                                                    <p className="text-xs text-white/50">
-                                                                        Закрыта {formatDateTime(selectedShift.closedAt, hotelTz)}
-                                                                    </p>
-                                                                )}
-                                                            </div>
-                                                            <span
-                                                                className={`rounded-full px-3 py-1 text-xs font-semibold ${selectedShift.status === 'OPEN'
-                                                                    ? 'bg-amber-400/20 text-amber-200'
-                                                                    : 'bg-emerald-400/10 text-emerald-200'
-                                                                    }`}
-                                                            >
-                                                                {selectedShift.status === 'OPEN' ? 'Активная' : 'Архив'}
-                                                            </span>
-                                                        </div>
-                                                        <div className="mt-3 grid gap-2 text-xs text-white/60 sm:grid-cols-3">
-                                                            <span>Старт: {formatKgs(selectedShift.openingCash)}</span>
-                                                            <span>Факт: {selectedShift.closingCash != null ? formatKgs(selectedShift.closingCash) : '—'}</span>
-                                                            <span>Итог наличных: {selectedShift.handoverCash != null ? formatKgs(selectedShift.handoverCash) : '—'}</span>
-                                                        </div>
-                                                        <p className="mt-2 text-xs text-white/70">
-                                                            Выплачено {formatKgs(selectedShift.payout.paid)} из {formatKgs(selectedShift.payout.expected)} • Осталось {formatKgs(selectedShift.payout.pending)}
-                                                        </p>
-                                                    </div>
-                                                ) : (
-                                                    <p className="text-sm text-white/60">Нет смен, подходящих под фильтр.</p>
-                                                )}
-                                                {filteredProfileShifts.length > 1 && (
-                                                    <div className="space-y-2">
-                                                        <div className="flex items-center justify-between text-xs uppercase tracking-widest text-white/40">
-                                                            <span>Список смен</span>
-                                                            <span className="text-white/60">{filteredProfileShifts.length}</span>
-                                                        </div>
-                                                        <div className="max-h-[220px] space-y-2 overflow-y-auto pr-1">
-                                                            {filteredProfileShifts.map((shift) => (
-                                                                <button
-                                                                    key={shift.id}
-                                                                    type="button"
-                                                                    onClick={() => setSelectedShiftId(shift.id)}
-                                                                    className={`w-full rounded-2xl border p-3 text-left text-sm transition ${selectedShiftId === shift.id
-                                                                        ? 'border-amber-300/80 bg-amber-400/10 text-amber-50'
-                                                                        : 'border-white/10 text-white/70 hover:border-white/30'
-                                                                        }`}
-                                                                >
-                                                                    <div className="flex items-center justify-between">
-                                                                        <span className="font-semibold">№{shift.number}</span>
-                                                                        <span className="text-xs uppercase tracking-widest">
-                                                                            {shift.status === 'OPEN' ? 'Активная' : 'Архив'}
-                                                                        </span>
-                                                                    </div>
-                                                                    <p className="text-xs text-white/60">{formatDateTime(shift.openedAt, hotelTz)}</p>
-                                                                </button>
-                                                            ))}
-                                                        </div>
-                                                    </div>
-                                                )}
-                                            </div>
+                                            {data?.shift && (
+                                                <Button type="button" size="sm" variant="secondary" onClick={() => handleProfileCloseShift()}>
+                                                    Закрыть смену
+                                                </Button>
+                                            )}
                                         </>
                                     )}
                                 </div>

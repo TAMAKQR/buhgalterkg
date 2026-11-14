@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { LedgerEntryType } from '@prisma/client';
+import { LedgerEntryType, ShiftStatus } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/server/session';
 import { assertHotelOperatorAccess } from '@/lib/permissions';
@@ -28,7 +28,11 @@ export async function GET(request: NextRequest) {
                 select: { shiftPayAmount: true, revenueSharePct: true, createdAt: true, pinCode: true, pinHash: true }
             }),
             prisma.shift.findMany({
-                where: { hotelId, managerId: session.id },
+                where: {
+                    hotelId,
+                    managerId: session.id,
+                    ...(session.role === 'MANAGER' ? { status: ShiftStatus.OPEN } : {})
+                },
                 orderBy: { openedAt: 'desc' },
                 take: 25
             }),

@@ -116,7 +116,8 @@ export async function GET(request: NextRequest) {
         const shifts = await prisma.shift.findMany({
             where: {
                 hotelId: hotelId ?? undefined,
-                managerId: session.role === 'MANAGER' ? session.id : undefined
+                managerId: session.role === 'MANAGER' ? session.id : undefined,
+                ...(session.role === 'MANAGER' ? { status: ShiftStatus.OPEN } : {})
             },
             orderBy: { openedAt: 'desc' },
             take: 20,
