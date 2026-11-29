@@ -176,18 +176,6 @@ export async function GET(request: NextRequest) {
         let managerPayoutTotals: Record<LedgerEntryType, number> | null = null;
         let shiftStayRevenue = 0;
         let shiftLedgerTruncated = false;
-        let shiftActivityLogsTruncated = false;
-        let shiftActivityLogs: Array<{
-            id: string;
-            stayId: string | null;
-            actorUserId: string | null;
-            actorName: string;
-            actorRole: string;
-            action: string;
-            details: Prisma.JsonValue;
-            createdAt: Date;
-            stay: { guestName: string | null; bookingNumber: string | null; roomLabel: string } | null;
-        }> = [];
         let shiftLedger: Array<{
             id: string;
             entryType: LedgerEntryType;
@@ -249,44 +237,6 @@ export async function GET(request: NextRequest) {
                     recordedAt: true
                 }
             });
-            const activityWindow = await prisma.roomStayAuditLog.findMany({
-                where: { hotelId, createdAt: { gte: shift.openedAt } },
-                orderBy: { createdAt: 'desc' },
-                take: 101,
-                select: {
-                    id: true,
-                    stayId: true,
-                    actorUserId: true,
-                    actorName: true,
-                    actorRole: true,
-                    action: true,
-                    details: true,
-                    createdAt: true,
-                    stay: {
-                        select: {
-                            guestName: true,
-                            bookingNumber: true,
-                            room: { select: { label: true } },
-                        },
-                    },
-                },
-            });
-            shiftActivityLogsTruncated = activityWindow.length > 100;
-            shiftActivityLogs = activityWindow.slice(0, 100).map((log) => ({
-                id: log.id,
-                stayId: log.stayId,
-                actorUserId: log.actorUserId,
-                actorName: log.actorName,
-                actorRole: log.actorRole,
-                action: log.action,
-                details: log.details,
-                createdAt: log.createdAt,
-                stay: log.stay ? {
-                    guestName: log.stay.guestName,
-                    bookingNumber: log.stay.bookingNumber,
-                    roomLabel: log.stay.room.label,
-                } : null,
-            }));
             shiftLedgerTruncated = ledgerWindow.length > 100;
             const ledgerEntries = ledgerWindow.slice(0, 100);
             const summaryEntries = shiftLedgerTruncated
@@ -463,8 +413,6 @@ export async function GET(request: NextRequest) {
             shiftStayRevenue,
             shiftLedger: serializedLedger,
             shiftLedgerTruncated,
-            shiftActivityLogs,
-            shiftActivityLogsTruncated,
             rooms: hotel.rooms.map((room) => {
                 const roomStays = staysByRoom.get(room.id) ?? [];
                 const linkedStay = room.currentStayId

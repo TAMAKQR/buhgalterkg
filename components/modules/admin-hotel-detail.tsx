@@ -177,10 +177,27 @@ interface ShiftLedgerPayload {
     };
 }
 
-type LedgerMethodFilter = 'ALL' | 'CASH' | 'CARD' | 'ONLINE';
-type LedgerKindFilter = 'ALL' | 'PREPAYMENT' | 'POSTPAYMENT' | 'STAY_PAYMENT' | 'EXPENSE' | 'COLLECTION' | 'PAYOUT' | 'ADJUSTMENT';
+interface ShiftActivityLog {
+    id: string;
+    stayId: string | null;
+    actorUserId: string | null;
+    actorName: string;
+    actorRole: string;
+    action: string;
+    details: unknown;
+    createdAt: string;
+    stay: { guestName: string | null; bookingNumber: string | null; roomLabel: string } | null;
+}
 
-const ledgerKind = (entry: LedgerEntryDetail): Exclude<LedgerKindFilter, 'ALL'> => {
+interface ShiftActivityPayload {
+    logs: ShiftActivityLog[];
+    truncated: boolean;
+}
+
+type LedgerMethodFilter = 'ALL' | 'CASH' | 'CARD' | 'ONLINE';
+type LedgerKindFilter = 'ALL' | 'PREPAYMENT' | 'POSTPAYMENT' | 'STAY_PAYMENT' | 'EXPENSE' | 'COLLECTION' | 'PAYOUT' | 'ADJUSTMENT' | 'ACTIVITY';
+
+const ledgerKind = (entry: LedgerEntryDetail): Exclude<LedgerKindFilter, 'ALL' | 'ACTIVITY'> => {
     const kind = typeof entry.meta?.kind === 'string' ? entry.meta.kind.toLowerCase() : '';
     const note = entry.note?.toLowerCase() ?? '';
     if (kind.includes('postpaid')) return 'POSTPAYMENT';
@@ -787,6 +804,15 @@ export const AdminHotelDetail = ({ hotelId }: AdminHotelDetailProps) => {
         (url: string) => get<ShiftLedgerPayload>(url),
         { revalidateFirstPage: true }
     );
+    const activityUrl = hotelId && selectedShiftId
+        ? `/api/admin/hotels/${hotelId}/activity?shiftId=${encodeURIComponent(selectedShiftId)}`
+        : null;
+    const {
+        data: selectedShiftActivity,
+        error: selectedShiftActivityError,
+        isLoading: isSelectedShiftActivityLoading,
+        mutate: mutateSelectedShiftActivity,
+    } = useSWR<ShiftActivityPayload>(activityUrl, (url: string) => get<ShiftActivityPayload>(url), { revalidateOnFocus: false });
     const [editingShift, setEditingShift] = useState<ShiftHistoryEntry | null>(null);
     const [editingLedgerEntry, setEditingLedgerEntry] = useState<LedgerEntryDetail | null>(null);
     const [isCreatingShift, setIsCreatingShift] = useState(false);
@@ -1076,6 +1102,7 @@ export const AdminHotelDetail = ({ hotelId }: AdminHotelDetailProps) => {
     const filteredShiftTransactions = useMemo(() => {
         const query = ledgerQuery.trim().toLocaleLowerCase('ru');
         return selectedShiftTransactions.filter((entry) => {
+            if (ledgerKindFilter === 'ACTIVITY') return false;
             if (ledgerMethodFilter !== 'ALL' && ledgerPaymentChannel(entry) !== ledgerMethodFilter) return false;
             if (ledgerKindFilter !== 'ALL' && ledgerKind(entry) !== ledgerKindFilter) return false;
             if (!query) return true;
@@ -1084,6 +1111,30 @@ export const AdminHotelDetail = ({ hotelId }: AdminHotelDetailProps) => {
                 .filter(Boolean).join(' ').toLocaleLowerCase('ru').includes(query);
         });
     }, [ledgerKindFilter, ledgerMethodFilter, ledgerQuery, selectedShiftTransactions]);
+    const filteredShiftTimeline = useMemo(() => {
+        const financeItems = filteredShiftTransactions.map((entry) => ({
+            kind: 'finance' as const,
+            id: entry.id,
+            recordedAt: entry.recordedAt,
+            entry,
+        }));
+        const query = ledgerQuery.trim().toLocaleLowerCase('ru');
+        const activityItems = ledgerMethodFilter === 'ALL' && (ledgerKindFilter === 'ALL' || ledgerKindFilter === 'ACTIVITY')
+            ? (selectedShiftActivity?.logs ?? []).filter((log) => {
+                if (!query) return true;
+                const detailsText = typeof log.details === 'string' ? log.details : JSON.stringify(log.details ?? {});
+                return [log.actorName, log.actorRole, log.action, detailsText, log.stay?.guestName,
+                    log.stay?.bookingNumber, log.stay?.roomLabel]
+                    .filter(Boolean).join(' ').toLocaleLowerCase('ru').includes(query);
+            }).map((log) => ({
+                kind: 'activity' as const,
+                id: log.id,
+                recordedAt: log.createdAt,
+                log,
+            }))
+            : [];
+        return [...financeItems, ...activityItems].sort((first, second) => Date.parse(second.recordedAt) - Date.parse(first.recordedAt));
+    }, [filteredShiftTransactions, ledgerKindFilter, ledgerMethodFilter, ledgerQuery, selectedShiftActivity?.logs]);
     const [isRoomHistoryExpanded, setIsRoomHistoryExpanded] = useState(false);
     const [isDirtyRoomsOpen, setIsDirtyRoomsOpen] = useState(false);
     const [roomOverviewMode, setRoomOverviewMode] = useState<RoomOverviewMode>('board');
@@ -3407,19 +3458,19 @@ export const AdminHotelDetail = ({ hotelId }: AdminHotelDetailProps) => {
                                                 </div>
                                             </div>
                                         </section>
-                                        {isSelectedShiftLedgerLoading ? (
+                                        {isSelectedShiftLedgerLoading || isSelectedShiftActivityLoading ? (
                                             <p className="mt-2 text-xs text-slate-400 dark:text-white/30">Загружаем операции выбранной смены…</p>
-                                        ) : selectedShiftLedgerError ? (
+                                        ) : selectedShiftLedgerError || selectedShiftActivityError ? (
                                             <div className="mt-2 flex items-center gap-2 text-xs text-rose-600 dark:text-rose-300">
                                                 <span>История операций недоступна.</span>
-                                                <Button type="button" size="sm" variant="ghost" onClick={() => void mutateSelectedShiftLedger()}>Повторить</Button>
+                                                <Button type="button" size="sm" variant="ghost" onClick={() => { void mutateSelectedShiftLedger(); void mutateSelectedShiftActivity(); }}>Повторить</Button>
                                             </div>
-                                        ) : selectedShiftTransactionTotal > 0 ? (
+                                        ) : selectedShiftTransactionTotal > 0 || (selectedShiftActivity?.logs.length ?? 0) > 0 ? (
                                             <div className="mt-4 w-full overflow-hidden rounded-xl border border-slate-200/80 bg-white dark:border-white/[0.07] dark:bg-white/[0.02]">
                                                 <div className="flex items-center justify-between gap-3 px-4 py-3">
                                                     <div>
                                                         <h4 className="text-base font-semibold text-slate-900 dark:text-white">
-                                                            Операции <span className="text-slate-400 dark:text-white/40">{selectedShiftTransactions.length < selectedShiftTransactionTotal ? `${selectedShiftTransactions.length} из ${selectedShiftTransactionTotal}` : selectedShiftTransactionTotal}</span>
+                                                            Операции <span className="text-slate-400 dark:text-white/40">{selectedShiftTransactionTotal + (selectedShiftActivity?.logs.length ?? 0)}</span>
                                                         </h4>
                                                     </div>
                                                     <Button
@@ -3440,12 +3491,48 @@ export const AdminHotelDetail = ({ hotelId }: AdminHotelDetailProps) => {
                                                                 <option value="ALL">Все оплаты</option><option value="CASH">Наличные</option><option value="CARD">Безнал</option><option value="ONLINE">Оплата на сайте / онлайн</option>
                                                             </Select>
                                                             <Select value={ledgerKindFilter} onChange={(event) => setLedgerKindFilter(event.target.value as LedgerKindFilter)}>
-                                                                <option value="ALL">Все операции</option><option value="PREPAYMENT">Предоплата</option><option value="POSTPAYMENT">Постоплата</option><option value="STAY_PAYMENT">Оплата проживания</option><option value="EXPENSE">Расход</option><option value="COLLECTION">Инкассация</option><option value="PAYOUT">Выплата</option><option value="ADJUSTMENT">Корректировка</option>
+                                                                <option value="ALL">Все операции</option><option value="PREPAYMENT">Предоплата</option><option value="POSTPAYMENT">Постоплата</option><option value="STAY_PAYMENT">Оплата проживания</option><option value="EXPENSE">Расход</option><option value="COLLECTION">Инкассация</option><option value="PAYOUT">Выплата</option><option value="ADJUSTMENT">Корректировка</option><option value="ACTIVITY">Действия сотрудников</option>
                                                             </Select>
                                                         </div>
-                                                        <p className="px-3 py-1.5 text-[11px] text-slate-400">Найдено: {filteredShiftTransactions.length}</p>
+                                                        <p className="px-3 py-1.5 text-[11px] text-slate-400">Найдено: {filteredShiftTimeline.length}</p>
                                                         <div className="max-h-[420px] divide-y divide-slate-200/70 overflow-y-auto dark:divide-white/[0.06]">
-                                                        {filteredShiftTransactions.map((entry) => {
+                                                        {filteredShiftTimeline.map((item) => {
+                                                            if (item.kind === 'activity') {
+                                                                const { log } = item;
+                                                                const details = log.details && typeof log.details === 'object' && !Array.isArray(log.details)
+                                                                    ? log.details as Record<string, unknown>
+                                                                    : {};
+                                                                const room = typeof details.room === 'string' ? details.room : log.stay?.roomLabel;
+                                                                const guest = typeof details.guestName === 'string' ? details.guestName : log.stay?.guestName;
+                                                                const actionLabels: Record<string, string> = {
+                                                                    booking_created: 'Создал бронь',
+                                                                    booking_cancelled: 'Отменил бронь',
+                                                                    guest_checked_in: 'Заселил гостя',
+                                                                    guest_checked_out: 'Выселил гостя',
+                                                                    stay_updated: 'Изменил данные проживания',
+                                                                };
+                                                                const actualAt = log.action === 'guest_checked_out'
+                                                                    ? details.actualCheckOut
+                                                                    : log.action === 'guest_checked_in' ? details.actualCheckIn : null;
+                                                                const context = [room ? `№ ${room}` : null, guest ? `Гость: ${guest}` : null,
+                                                                    log.stay?.bookingNumber ? `Бронь № ${log.stay.bookingNumber}` : null].filter(Boolean).join(' · ');
+                                                                return (
+                                                                    <div key={`activity-${log.id}`} className="px-3 py-2.5">
+                                                                        <div className="flex items-center justify-between gap-3">
+                                                                            <div className="min-w-0">
+                                                                                <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+                                                                                    <p className="text-xs font-medium text-violet-700 dark:text-violet-300">{actionLabels[log.action] ?? log.action}</p>
+                                                                                    <span className="text-[11px] text-slate-500 dark:text-white/45">{formatDateTime(log.createdAt, hotelTz)} · {log.actorName}</span>
+                                                                                </div>
+                                                                                {context ? <p className="mt-0.5 text-[11px] text-slate-600 dark:text-white/60">{context}</p> : null}
+                                                                                {typeof actualAt === 'string' ? <p className="mt-0.5 text-[11px] text-slate-500">Фактическое время: {formatDateTime(actualAt, hotelTz)}</p> : null}
+                                                                            </div>
+                                                                            <span className="shrink-0 rounded-full bg-violet-100 px-2 py-1 text-[10px] font-medium text-violet-800 dark:bg-violet-400/10 dark:text-violet-200">Действие</span>
+                                                                        </div>
+                                                                    </div>
+                                                                );
+                                                            }
+                                                            const entry = item.entry;
                                                             const note = entry.note?.trim() || null;
                                                             const categoryName = entry.category?.name?.trim() || null;
                                                             const stayDetails = entry.stay ? [
@@ -3487,7 +3574,7 @@ export const AdminHotelDetail = ({ hotelId }: AdminHotelDetailProps) => {
                                                                 </div>
                                                             );
                                                         })}
-                                                        {!filteredShiftTransactions.length ? <p className="px-3 py-8 text-center text-sm text-slate-400">Операции не найдены</p> : null}
+                                                        {!filteredShiftTimeline.length ? <p className="px-3 py-8 text-center text-sm text-slate-400">Операции не найдены</p> : null}
                                                         {hasMoreSelectedShiftTransactions ? (
                                                             <div className="flex justify-center px-3 py-3">
                                                                 <Button
