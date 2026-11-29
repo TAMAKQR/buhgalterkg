@@ -136,6 +136,22 @@ interface ManagerStateResponse {
         recordedAt: string;
     }> | null;
     shiftLedgerTruncated?: boolean;
+    shiftActivityLogs?: Array<{
+        id: string;
+        stayId: string | null;
+        actorUserId: string | null;
+        actorName: string;
+        actorRole: string;
+        action: string;
+        details: unknown;
+        createdAt: string;
+        stay: {
+            guestName: string | null;
+            bookingNumber: string | null;
+            roomLabel: string;
+        } | null;
+    }> | null;
+    shiftActivityLogsTruncated?: boolean;
     expenseCategories?: Array<{
         id: string;
         name: string;
@@ -222,9 +238,9 @@ interface ManagerProfileResponse {
 
 type CashCurrencyCode = 'KGS' | 'KZT' | 'USD';
 type LedgerMethodFilter = 'ALL' | 'CASH' | 'CARD' | 'ONLINE';
-type LedgerKindFilter = 'ALL' | 'PREPAYMENT' | 'POSTPAYMENT' | 'STAY_PAYMENT' | 'EXPENSE' | 'COLLECTION' | 'PAYOUT' | 'ADJUSTMENT';
+type LedgerKindFilter = 'ALL' | 'PREPAYMENT' | 'POSTPAYMENT' | 'STAY_PAYMENT' | 'EXPENSE' | 'COLLECTION' | 'PAYOUT' | 'ADJUSTMENT' | 'ACTIVITY';
 
-const ledgerKind = (entry: NonNullable<ManagerStateResponse['shiftLedger']>[number]): Exclude<LedgerKindFilter, 'ALL'> => {
+const ledgerKind = (entry: NonNullable<ManagerStateResponse['shiftLedger']>[number]): Exclude<LedgerKindFilter, 'ALL' | 'ACTIVITY'> => {
     const kind = typeof entry.meta?.kind === 'string' ? entry.meta.kind.toLowerCase() : '';
     const note = entry.note?.toLowerCase() ?? '';
     if (kind.includes('postpaid')) return 'POSTPAYMENT';
@@ -907,6 +923,7 @@ export const ManagerScreen = ({ user, onLogout }: { user: SessionUser; onLogout?
     const filteredShiftLedger = useMemo(() => {
         const query = ledgerQuery.trim().toLocaleLowerCase('ru');
         return shiftLedger.filter((entry) => {
+            if (ledgerKindFilter === 'ACTIVITY') return false;
             if (ledgerMethodFilter !== 'ALL' && ledgerPaymentChannel(entry) !== ledgerMethodFilter) return false;
             if (ledgerKindFilter !== 'ALL' && ledgerKind(entry) !== ledgerKindFilter) return false;
             if (!query) return true;
@@ -915,6 +932,30 @@ export const ManagerScreen = ({ user, onLogout }: { user: SessionUser; onLogout?
                 .filter(Boolean).join(' ').toLocaleLowerCase('ru').includes(query);
         });
     }, [ledgerKindFilter, ledgerMethodFilter, ledgerQuery, shiftLedger]);
+    const filteredOperationsTimeline = useMemo(() => {
+        const financeItems = filteredShiftLedger.map((entry) => ({
+            kind: 'finance' as const,
+            id: entry.id,
+            recordedAt: entry.recordedAt,
+            entry,
+        }));
+        const query = ledgerQuery.trim().toLocaleLowerCase('ru');
+        const activityItems = ledgerKindFilter === 'ALL' || ledgerKindFilter === 'ACTIVITY'
+            ? (data?.shiftActivityLogs ?? []).filter((log) => {
+                if (!query) return true;
+                const detailsText = typeof log.details === 'string' ? log.details : JSON.stringify(log.details ?? {});
+                return [log.actorName, log.actorRole, log.action, detailsText, log.stay?.guestName,
+                    log.stay?.bookingNumber, log.stay?.roomLabel]
+                    .filter(Boolean).join(' ').toLocaleLowerCase('ru').includes(query);
+            }).map((log) => ({
+                kind: 'activity' as const,
+                id: log.id,
+                recordedAt: log.createdAt,
+                log,
+            }))
+            : [];
+        return [...financeItems, ...activityItems].sort((a, b) => Date.parse(b.recordedAt) - Date.parse(a.recordedAt));
+    }, [data?.shiftActivityLogs, filteredShiftLedger, ledgerKindFilter, ledgerQuery]);
     const shiftLedgerTruncated = Boolean(data?.shiftLedgerTruncated);
     const shiftCashByCurrency = useMemo(() => data?.shiftCashByCurrency ?? [], [data?.shiftCashByCurrency]);
     const expenseCategories = data?.expenseCategories ?? [];
@@ -4247,7 +4288,9 @@ export const ManagerScreen = ({ user, onLogout }: { user: SessionUser; onLogout?
                                             <div>
                                                 <h3 className="text-sm font-semibold">Последние операции</h3>
                                                 <p className="text-xs text-slate-500 dark:text-white/60">
-                                                    {shiftLedgerTruncated ? `Последние ${shiftLedger.length} операций` : `${shiftLedger.length} записей`}
+                                                    {shiftLedgerTruncated || data?.shiftActivityLogsTruncated
+                                                        ? `Последние ${filteredOperationsTimeline.length} событий`
+                                                        : `${filteredOperationsTimeline.length} событий`}
                                                 </p>
                                             </div>
                                             <span className="rounded-full border border-slate-300 px-3 py-1 text-xs text-slate-600 dark:border-white/20 dark:text-white/80">
@@ -4262,13 +4305,51 @@ export const ManagerScreen = ({ user, onLogout }: { user: SessionUser; onLogout?
                                                         <option value="ALL">Все оплаты</option><option value="CASH">Наличные</option><option value="CARD">Безнал</option><option value="ONLINE">Оплата на сайте / онлайн</option>
                                                     </select>
                                                     <select value={ledgerKindFilter} onChange={(event) => setLedgerKindFilter(event.target.value as LedgerKindFilter)} className="h-9 rounded-md border border-slate-200 bg-white px-2 text-sm dark:border-white/10 dark:bg-[#171b22]">
-                                                        <option value="ALL">Все операции</option><option value="PREPAYMENT">Предоплата</option><option value="POSTPAYMENT">Постоплата</option><option value="STAY_PAYMENT">Оплата проживания</option><option value="EXPENSE">Расход</option><option value="COLLECTION">Инкассация</option><option value="PAYOUT">Выплата</option><option value="ADJUSTMENT">Корректировка</option>
+                                                        <option value="ALL">Все операции</option><option value="PREPAYMENT">Предоплата</option><option value="POSTPAYMENT">Постоплата</option><option value="STAY_PAYMENT">Оплата проживания</option><option value="EXPENSE">Расход</option><option value="COLLECTION">Инкассация</option><option value="PAYOUT">Выплата</option><option value="ADJUSTMENT">Корректировка</option><option value="ACTIVITY">Действия сотрудников</option>
                                                     </select>
                                                 </div>
-                                                <p className="py-1.5 text-[11px] text-slate-500 dark:text-white/40">Найдено: {filteredShiftLedger.length}</p>
+                                                <p className="py-1.5 text-[11px] text-slate-500 dark:text-white/40">Найдено: {filteredOperationsTimeline.length}</p>
                                                 <div className="divide-y divide-slate-200 dark:divide-white/[0.06]">
-                                                {filteredShiftLedger.length ? (
-                                                    filteredShiftLedger.map((entry) => {
+                                                {filteredOperationsTimeline.length ? (
+                                                    filteredOperationsTimeline.map((item) => {
+                                                        if (item.kind === 'activity') {
+                                                            const { log } = item;
+                                                            const details = log.details && typeof log.details === 'object' && !Array.isArray(log.details)
+                                                                ? log.details as Record<string, unknown>
+                                                                : {};
+                                                            const room = typeof details.room === 'string' ? details.room : log.stay?.roomLabel;
+                                                            const guest = typeof details.guestName === 'string' ? details.guestName : log.stay?.guestName;
+                                                            const actionLabel: Record<string, string> = {
+                                                                booking_created: 'Создал бронь',
+                                                                booking_cancelled: 'Отменил бронь',
+                                                                guest_checked_in: 'Заселил гостя',
+                                                                guest_checked_out: 'Выселил гостя',
+                                                                stay_updated: 'Изменил данные проживания',
+                                                            };
+                                                            const actualTime = log.action === 'guest_checked_out'
+                                                                ? details.actualCheckOut
+                                                                : log.action === 'guest_checked_in' ? details.actualCheckIn : null;
+                                                            return (
+                                                                <div key={`activity-${log.id}`} className="py-2 text-xs">
+                                                                    <div className="flex items-start justify-between gap-3">
+                                                                        <div className="min-w-0">
+                                                                            <span className="text-slate-500 dark:text-white/50">{formatDateTime(log.createdAt, hotelTz)}</span>
+                                                                            <span className="ml-2 font-medium text-violet-700 dark:text-violet-300">{actionLabel[log.action] ?? log.action}</span>
+                                                                            <span className="ml-2 text-slate-500 dark:text-white/50">{log.actorName}</span>
+                                                                            {[room ? `№ ${room}` : null, guest ? `Гость: ${guest}` : null, log.stay?.bookingNumber ? `Бронь № ${log.stay.bookingNumber}` : null]
+                                                                                .filter(Boolean).length > 0 && (
+                                                                                <p className="mt-1 break-words text-[11px] text-slate-600 dark:text-white/60">
+                                                                                    {[room ? `№ ${room}` : null, guest ? `Гость: ${guest}` : null, log.stay?.bookingNumber ? `Бронь № ${log.stay.bookingNumber}` : null].filter(Boolean).join(' · ')}
+                                                                                </p>
+                                                                            )}
+                                                                            {typeof actualTime === 'string' && <p className="mt-1 text-[11px] text-slate-500">Фактическое время: {formatDateTime(actualTime, hotelTz)}</p>}
+                                                                        </div>
+                                                                        <span className="shrink-0 rounded-full bg-violet-100 px-2 py-1 text-[10px] font-medium text-violet-800 dark:bg-violet-400/10 dark:text-violet-200">Действие</span>
+                                                                    </div>
+                                                                </div>
+                                                            );
+                                                        }
+                                                        const entry = item.entry;
                                                         const timestamp = formatDateTime(entry.recordedAt, hotelTz);
                                                         const isIncomingEntry = ['CASH_IN', 'ADJUSTMENT'].includes(entry.entryType);
                                                         const entrySign = isIncomingEntry ? 1 : -1;
