@@ -10,6 +10,7 @@ import { lockRoomsForStayMutation } from '@/lib/server/room-stay-lock';
 import { lockShiftsForLedgerMutation } from '@/lib/server/shift-lock';
 import { detectStayPaymentMethod, normalizeBookingSource, resolveBookingSource, sumStayPayments } from '@/lib/stays';
 import { normalizeMealPlan } from '@/lib/meal-plan';
+import { writeStayAuditLog } from '@/lib/server/stay-audit';
 
 export const dynamic = 'force-dynamic';
 const BOOKING_TURNOVER_MS = 30 * 60 * 1000;
@@ -194,6 +195,21 @@ export async function POST(request: NextRequest) {
                     cardPaid: prepaymentCard,
                     onlinePaid: prepaymentOnline
                 }
+            });
+
+            await writeStayAuditLog(tx, {
+                hotelId: room.hotelId,
+                stayId: createdStay.id,
+                actor: session,
+                action: 'booking_created',
+                details: {
+                    guestName: createdStay.guestName,
+                    room: room.label,
+                    scheduledCheckIn: createdStay.scheduledCheckIn.toISOString(),
+                    scheduledCheckOut: createdStay.scheduledCheckOut.toISOString(),
+                    bookingSource: createdStay.bookingSource,
+                    bookingNumber: createdStay.bookingNumber,
+                },
             });
 
             if (ledgerPrepaymentMethod && requestedShift) {

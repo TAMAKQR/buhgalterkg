@@ -11,6 +11,7 @@ import { lockShiftsForLedgerMutation } from '@/lib/server/shift-lock';
 import { readJsonBody, RequestBodyTooLargeError } from '@/lib/server/read-json-body';
 import { detectStayPaymentMethod, normalizeBookingSource, resolveBookingSource, sumStayPayments } from '@/lib/stays';
 import { normalizeMealPlan } from '@/lib/meal-plan';
+import { writeStayAuditLog } from '@/lib/server/stay-audit';
 
 export const dynamic = 'force-dynamic';
 
@@ -766,6 +767,21 @@ export async function POST(request: NextRequest) {
                         cardPaid,
                         onlinePaid,
                         tariffPending,
+                    },
+                });
+
+                await writeStayAuditLog(tx, {
+                    hotelId: payload.hotelId,
+                    stayId: stay.id,
+                    actor: session,
+                    action: isGroupBooking ? 'booking_created' : 'guest_checked_in',
+                    details: {
+                        guestName: stay.guestName,
+                        room: room.label,
+                        groupRef,
+                        scheduledCheckIn: stay.scheduledCheckIn.toISOString(),
+                        scheduledCheckOut: stay.scheduledCheckOut.toISOString(),
+                        actualCheckIn: stay.actualCheckIn?.toISOString() ?? null,
                     },
                 });
 

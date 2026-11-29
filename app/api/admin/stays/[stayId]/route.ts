@@ -12,6 +12,7 @@ import { detectStayPaymentMethod, normalizeBookingSource, resolveBookingSource, 
 import { normalizeMealPlan } from '@/lib/meal-plan';
 import { lockRoomsForStayMutation } from '@/lib/server/room-stay-lock';
 import { lockShiftsForLedgerMutation } from '@/lib/server/shift-lock';
+import { writeStayAuditLog } from '@/lib/server/stay-audit';
 
 export const dynamic = 'force-dynamic';
 
@@ -814,6 +815,29 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
                     await tx.room.update({ where: { id: stay.roomId }, data: nextRoomData });
                 }
             }
+
+            const action = isCancellingStay
+                ? 'booking_cancelled'
+                : result.actualCheckOut && !lockedStay.actualCheckOut
+                    ? 'guest_checked_out'
+                    : result.actualCheckIn && !lockedStay.actualCheckIn
+                        ? 'guest_checked_in'
+                        : 'stay_updated';
+            await writeStayAuditLog(tx, {
+                hotelId: stay.hotelId,
+                stayId: result.id,
+                actor: session,
+                action,
+                details: {
+                    guestName: result.guestName,
+                    room: stay.room.label,
+                    changedFields: Object.keys(transactionUpdateData),
+                    actualCheckIn: result.actualCheckIn?.toISOString() ?? null,
+                    actualCheckOut: result.actualCheckOut?.toISOString() ?? null,
+                    scheduledCheckIn: result.scheduledCheckIn.toISOString(),
+                    scheduledCheckOut: result.scheduledCheckOut.toISOString(),
+                },
+            });
 
             return {
                 result,

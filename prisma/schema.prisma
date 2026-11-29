@@ -23,6 +23,7 @@ model User {
   receivedHandovers Shift[]     @relation("ShiftHandoverRecipient")
   verifiedGuestProfiles GuestProfile[] @relation("GuestProfileVerifiedBy")
   guestProfileAuditLogs GuestProfileAuditLog[]
+  roomStayAuditLogs RoomStayAuditLog[]
 }
 
 model Hotel {
@@ -61,6 +62,7 @@ model Hotel {
   guestProfiles   GuestProfile[]
   verifiedGuestProfiles GuestProfile[] @relation("GuestProfileVerifiedHotel")
   guestProfileAuditLogs GuestProfileAuditLog[]
+  roomStayAuditLogs RoomStayAuditLog[]
   guestQrTokens   GuestQrToken[]
   rooms           Room[]
   stays           RoomStay[]
@@ -338,12 +340,33 @@ model RoomStay {
   shift             Shift?         @relation(fields: [shiftId], references: [id])
   transfers         StayTransfer[]
   exelyReservationRoom ExelyReservationRoom?
+  auditLogs         RoomStayAuditLog[]
 
   @@index([hotelId, groupRef])
   @@index([guestProfileId])
   @@index([roomId, status, scheduledCheckIn, scheduledCheckOut])
   @@index([hotelId, status, scheduledCheckIn])
   @@index([shiftId])
+}
+
+model RoomStayAuditLog {
+  id          String   @id @default(cuid())
+  hotelId     String   @map("hotel_id")
+  stayId      String?  @map("stay_id")
+  actorUserId String?  @map("actor_user_id")
+  actorName   String   @map("actor_name")
+  actorRole   String   @map("actor_role")
+  action      String
+  details     Json?
+  createdAt   DateTime @default(now()) @map("created_at")
+  hotel       Hotel    @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+  stay        RoomStay? @relation(fields: [stayId], references: [id], onDelete: SetNull)
+  actorUser   User?    @relation(fields: [actorUserId], references: [id], onDelete: SetNull)
+
+  @@index([hotelId, createdAt])
+  @@index([actorUserId, createdAt])
+  @@index([stayId, createdAt])
+  @@map("room_stay_audit_logs")
 }
 
 model ExelyConnection {

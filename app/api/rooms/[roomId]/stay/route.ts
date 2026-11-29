@@ -13,6 +13,7 @@ import { normalizeMealPlan } from '@/lib/meal-plan';
 import { convertCashToAccounting, makeDefaultMoneyBreakdown } from '@/lib/currency';
 import { lockRoomsForStayMutation } from '@/lib/server/room-stay-lock';
 import { lockShiftsForLedgerMutation } from '@/lib/server/shift-lock';
+import { writeStayAuditLog } from '@/lib/server/stay-audit';
 
 export const dynamic = 'force-dynamic';
 const BOOKING_TURNOVER_MS = 30 * 60 * 1000;
@@ -310,6 +311,21 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
                     }
                 });
 
+                await writeStayAuditLog(tx, {
+                    hotelId: room.hotelId,
+                    stayId: createdStay.id,
+                    actor: session,
+                    action: 'booking_created',
+                    details: {
+                        guestName: createdStay.guestName,
+                        room: room.label,
+                        scheduledCheckIn: createdStay.scheduledCheckIn.toISOString(),
+                        scheduledCheckOut: createdStay.scheduledCheckOut.toISOString(),
+                        bookingSource: createdStay.bookingSource,
+                        bookingNumber: createdStay.bookingNumber,
+                    },
+                });
+
                 const ledgerPayloads = [
                     { amount: cashAmount, method: PaymentMethod.CASH },
                     { amount: cardAmount, method: PaymentMethod.CARD }
@@ -436,6 +452,18 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
                 if (claimed.count !== 1) {
                     throw new SessionError('Бронь уже отменена или изменена', 409);
                 }
+
+                await writeStayAuditLog(tx, {
+                    hotelId: room.hotelId,
+                    stayId: lockedScheduledStay.id,
+                    actor: session,
+                    action: 'booking_cancelled',
+                    details: {
+                        guestName: lockedScheduledStay.guestName,
+                        room: room.label,
+                        cancelledAt: new Date().toISOString(),
+                    },
+                });
 
                 if (cancellationPaymentAction === CancellationPaymentAction.REFUND) {
                     const linkedIncomeEntries = await tx.cashEntry.findMany({
@@ -1160,6 +1188,19 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
                     });
                 }
 
+                await writeStayAuditLog(tx, {
+                    hotelId: room.hotelId,
+                    stayId: nextStay.id,
+                    actor: session,
+                    action: 'guest_checked_in',
+                    details: {
+                        guestName: nextStay.guestName,
+                        room: room.label,
+                        actualCheckIn: nextStay.actualCheckIn?.toISOString() ?? null,
+                        scheduledCheckOut: nextStay.scheduledCheckOut.toISOString(),
+                    },
+                });
+
                 return {
                     stay: nextStay,
                     totalAmount,
@@ -1610,9 +1651,21 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
                 throw new SessionError('Номер уже изменён другой операцией', 409);
             }
 
-            return tx.roomStay.findUniqueOrThrow({
+            const checkedOutStayResult = await tx.roomStay.findUniqueOrThrow({
                 where: { id: currentStay.id },
             });
+            await writeStayAuditLog(tx, {
+                hotelId: room.hotelId,
+                stayId: checkedOutStayResult.id,
+                actor: session,
+                action: 'guest_checked_out',
+                details: {
+                    guestName: checkedOutStayResult.guestName,
+                    room: room.label,
+                    actualCheckOut: checkedOutStayResult.actualCheckOut?.toISOString() ?? null,
+                },
+            });
+            return checkedOutStayResult;
         });
 
         try {
