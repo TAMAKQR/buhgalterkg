@@ -16,7 +16,7 @@ export const writeStayAuditLog = async (
     data: {
         hotelId: input.hotelId,
         stayId: input.stayId ?? null,
-        actorUserId: input.actor.id,
+        actorUserId: input.actor.id === 'manual-admin' ? null : input.actor.id,
         actorName: input.actor.displayName,
         actorRole: input.actor.role,
         action: input.action,
